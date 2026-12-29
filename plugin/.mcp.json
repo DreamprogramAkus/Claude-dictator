@@ -1,0 +1,7 @@
+{
+  "team": {
+    "type": "stdio",
+    "command": "python3",
+    "args": ["-I", "-B", "${CLAUDE_PLUGIN_ROOT}/scripts/team.py", "serve", "${CLAUDE_PROJECT_DIR}"]
+  }
+}

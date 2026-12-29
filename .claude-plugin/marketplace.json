@@ -1,0 +1,14 @@
+{
+  "name": "claude-dictator",
+  "owner": {
+    "name": "Claude Dictator"
+  },
+  "plugins": [
+    {
+      "name": "dictator",
+      "source": "./plugin",
+      "description": "Claude Code with Codex and Google Antigravity workers."
+    }
+  ],
+  "description": "Local marketplace for the Claude Dictator plugin and worker tools."
+}
