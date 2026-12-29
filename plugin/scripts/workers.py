@@ -87,7 +87,7 @@ async def doctor(root):
     return {"workspace": str(root), **dict(zip(names, await asyncio.gather(*(check(n) for n in names))))}
 
 
-def request(provider, mode, task, scope):
+def request(provider, mode, task, scope, focus=""):
     brief = (
         "You are a one-shot worker reporting to Claude. Stay in the current workspace. "
         "Do not delegate, commit, publish, deploy, contact people, access secrets, "
@@ -98,7 +98,7 @@ def request(provider, mode, task, scope):
         brief += "Review only. Do not change files or run commands with side effects.\n"
     else:
         brief += "Edit only these relative files or directories: " + json.dumps(scope) + ".\n"
-    prompt = brief + "\nAssignment from Claude:\n" + task
+    prompt = brief + focus + "\nAssignment from Claude:\n" + task
     path = locate(provider)
     if provider == "codex":
         policy = "workspace-write" if mode == "edit" else "read-only"
@@ -206,13 +206,43 @@ class Job:
         self.proc = None
         self.handle = None
         self.stop_requested = False
+        self.reviewer = None
 
     def view(self, full=True):
         elapsed = (self.ended or time.monotonic()) - self.started
         return {"id": self.id, "worker": self.provider, "mode": self.mode,
                 **({"scope": self.scope} if self.scope else {}),
+                **({"phase": "review", "reviewer": self.reviewer.provider}
+                   if self.reviewer is not None else {}),
                 "status": self.status, "seconds": round(elapsed, 1),
                 **(self.details if full else {})}
+
+    async def implement_and_review(self, root, args, data, task):
+        # Keep the exclusive writer slot until the reviewer has seen the stable tree.
+        await self.run(root, args, data)
+        if self.status != "completed" or self.stop_requested:
+            return
+        self.proc = None
+        self.status, self.ended = "running", None
+        self.reviewer = Job("antigravity", "review", None, self.timeout)
+        focus = ("Independently verify the implementation in " + json.dumps(self.scope) +
+                 ". Inspect the actual changes, including new files. Identify regressions, "
+                 "missing checks and unmet requirements. The assignment below describes the "
+                 "writer's goal. Do not implement it or change anything.\n")
+        try:
+            argv, payload = request("antigravity", "review", task, None, focus)
+            self.reviewer.handle = asyncio.create_task(self.reviewer.run(root, argv, payload))
+            await self.reviewer.handle
+            # Only the parent ID is an addressable job in this server.
+            review = self.reviewer.view()
+            del review["id"]
+        except (ValueError, OSError) as exc:
+            review = {"worker": "antigravity", "status": "unavailable", "error": str(exc)}
+        self.details["review"] = review
+        self.status = "completed" if review["status"] == "completed" else "partial"
+        if self.stop_requested:
+            self.status = "cancelled"
+        self.ended = time.monotonic()
 
     async def run(self, root, args, data):
         try:
@@ -247,7 +277,9 @@ class Job:
         # Do not interrupt subprocess creation before we have its process group.
         if not self.stop_requested:
             self.stop_requested = True
-            if self.proc is not None and self.status == "running":
+            if self.reviewer is not None and self.reviewer.handle is not None:
+                await self.reviewer.stop()
+            elif self.proc is not None and self.status == "running":
                 self.handle.cancel()
         await asyncio.shield(self.handle)
 
@@ -259,9 +291,9 @@ class Team:
             raise ValueError("Start Claude inside a project folder.")
         self.jobs = {}
 
-    def delegate(self, worker, task, mode="review", scope=None, timeout=900):
-        if worker not in (*PROVIDERS, "both") or mode not in ("review", "edit"):
-            raise ValueError("Choose codex, antigravity or both, and review or edit.")
+    def delegate(self, worker="auto", task=None, mode="review", scope=None, timeout=900):
+        if worker not in (*PROVIDERS, "both", "auto") or mode not in ("review", "edit"):
+            raise ValueError("Choose auto, codex, antigravity or both, and review or edit.")
         if not isinstance(task, str) or not task.strip() or len(task) > 16000 or "\0" in task:
             raise ValueError("Provide a task of 1 to 16000 characters.")
         if type(timeout) is not int or not 10 <= timeout <= 3600:
@@ -281,7 +313,11 @@ class Team:
                     raise ValueError("Use relative project paths, excluding secrets and tool configuration.")
         elif scope is not None:
             raise ValueError("Put review targets in task. Scope is for edits.")
-        providers = PROVIDERS if worker == "both" else (worker,)
+        automatic_edit = worker == "auto" and mode == "edit"
+        if worker == "auto":
+            providers = ("codex",) if automatic_edit else PROVIDERS
+        else:
+            providers = PROVIDERS if worker == "both" else (worker,)
         active = [j for j in self.jobs.values() if not j.handle.done()]
         if active and (mode == "edit" or any(j.mode == "edit" for j in active)):
             raise ValueError("Writer needs exclusive access. Wait for running jobs first.")
@@ -294,15 +330,25 @@ class Team:
                 del self.jobs[job.id]
         started = []
         for name in providers:
+            focus = ""
+            if worker == "auto" and mode == "review":
+                focus = ("Focus on correctness, failure paths, data flow and regressions.\n"
+                         if name == "codex" else
+                         "Focus on user-visible behavior, edge cases, alternatives and test gaps.\n")
             try:
-                args, data = request(name, mode, task, scope)
+                args, data = request(name, mode, task, scope, focus)
             except ValueError as exc:
                 started.append({"worker": name, "status": "unavailable", "error": str(exc)})
                 continue
             job = Job(name, mode, scope, timeout)
             self.jobs[job.id] = job
-            job.handle = asyncio.create_task(job.run(self.root, args, data))
+            if automatic_edit:
+                job.handle = asyncio.create_task(job.implement_and_review(self.root, args, data, task))
+            else:
+                job.handle = asyncio.create_task(job.run(self.root, args, data))
             started.append(job.view())
+            if automatic_edit:
+                started[-1]["next"] = "antigravity review"
         return {"jobs": started}
 
     def get(self, job_id):

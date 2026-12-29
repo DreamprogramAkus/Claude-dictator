@@ -55,6 +55,34 @@ class WorkerTests(Fixture, unittest.IsolatedAsyncioTestCase):
         jobs = await self.collect(ids)
         self.assertEqual([j.get("report") for j in jobs], ["codex barrier", "agy barrier"], jobs)
 
+    async def test_failed_writer_stops_automatic_review(self):
+        job, = await self.collect(self.start("auto", "break", mode="edit", scope=["fix.txt"]))
+        self.assertEqual(job["status"], "failed")
+        self.assertNotIn("review", job)
+
+    async def test_missing_reviewer_keeps_writer_result(self):
+        with patch.dict(os.environ, {"DICTATOR_AGY": str(self.home / "missing")}):
+            job, = await self.collect(self.start("auto", "write", mode="edit", scope=["fix.txt"]))
+        self.assertEqual(job["status"], "partial", job)
+        self.assertEqual(job["review"]["status"], "unavailable")
+        self.assertEqual(job["report"], "codex private report")
+
+    async def test_auto_review_cancellation_and_exclusive_slot(self):
+        id, = self.start("auto", "write-slow-review", mode="edit", scope=["fix.txt"])
+        for _ in range(150):
+            if (self.demo / "agy.pid").exists():
+                break
+            await asyncio.sleep(0.02)
+        pid = int((self.demo / "agy.pid").read_text())
+        self.assertEqual(self.team.get(id).view()["phase"], "review")
+        with self.assertRaisesRegex(ValueError, "exclusive"):
+            self.start()
+        job = await self.team.cancel(id)
+        self.assertEqual(job["status"], "cancelled")
+        self.assertEqual(job["review"]["status"], "cancelled")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
     async def test_untrusted_prompt_is_data(self):
         task = 'echo $(touch injected) && /exit\n"quoted" 你好'
         jobs = await self.collect(self.start("both", task))
@@ -174,6 +202,21 @@ class LauncherTests(Fixture, unittest.TestCase):
     def test_smoke_against_stubs(self):
         self.assertEqual(self.launch("--smoke").stdout.splitlines(), ["codex ready", "antigravity ready"])
 
+    def test_prompt_hook_skips_plan_commands_and_nested_agents(self):
+        def route(prompt, **kw):
+            raw = json.dumps(dict(prompt=prompt, **kw))
+            output = subprocess.check_output([sys.executable, "-I", "-B", SCRIPTS / "team.py", "route"],
+                                             input=raw, text=True)
+            return json.loads(output)
+        self.assertFalse(route("/dictator:doctor"))
+        self.assertFalse(route("fix this", permission_mode="plan"))
+        self.assertFalse(route("fix this", agent_id="subtask"))
+        prompt = "修复存档失败。Do not expose this private text."
+        hook = route(prompt, permission_mode="auto")["hookSpecificOutput"]
+        self.assertEqual(hook["hookEventName"], "UserPromptSubmit")
+        self.assertIn("dictator:run", hook["additionalContext"])
+        self.assertNotIn(prompt, str(hook))
+
 
 class StdioTests(Fixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -216,6 +259,19 @@ class StdioTests(Fixture, unittest.IsolatedAsyncioTestCase):
         jobs = (await self.call("result", ids=ids, wait=6))["jobs"]
         self.assertEqual([j.get("report") for j in jobs], ["codex check", "agy check"], jobs)
         self.assertEqual((await self.call("doctor"))["workspace"], str(self.demo))
+
+    async def test_auto_routes_without_worker_selection(self):
+        parallel = await self.call("delegate", task="roles")
+        ids = [j["id"] for j in parallel["jobs"]]
+        jobs = (await self.call("result", ids=ids, wait=6))["jobs"]
+        self.assertEqual([j.get("report") for j in jobs], ["codex roles", "agy roles"], jobs)
+        batch = await self.call("delegate", task="write", mode="edit", scope=["fix.txt"])
+        id, = [j["id"] for j in batch["jobs"]]
+        job, = (await self.call("result", ids=[id], wait=6))["jobs"]
+        self.assertEqual(job["status"], "completed", job)
+        self.assertEqual(job["report"], "codex private report")
+        self.assertEqual(job["review"]["report"], "agy checked after edit")
+        self.assertEqual((self.demo / "fix.txt").read_text(), "codex")
 
     async def test_shutdown_cancels_jobs(self):
         await self.call("delegate", worker="antigravity", task="wait")

@@ -1,6 +1,16 @@
 # Claude Dictator
 
-Claude Code leads the task, makes routine decisions, assigns work to your existing Codex and Google Antigravity CLIs, then checks the result. Ask naturally or use a slash command. The plugin works with your project instructions and existing skills, including Workbench if present.
+Claude Code leads the task, makes routine decisions, assigns work to your existing Codex and Google Antigravity CLIs, then checks the result. Use ordinary language. The plugin works with your project instructions and existing skills, including Workbench if present.
+
+## Automatic distribution
+
+| Ask Claude | What happens |
+| --- | --- |
+| “Fix the save corruption bug and add a regression test.” | Claude scopes the change. Codex implements it. After Codex responds successfully, the server sends Antigravity to review the resulting files. Claude checks both reports and tests the change. |
+| “Find out why gameplay stutters when loading a level.” | Codex investigates code paths while Antigravity looks for user-visible edge cases and gaps in testing. Claude reconciles their findings. |
+| “Work solo on this” or “Use only Codex” | Claude follows your provider choice. Small tasks and ordinary questions stay with Claude. |
+
+On each normal prompt the plugin gives Claude a routing instruction. Claude decides whether the task is substantial and safe to share, then prepares a focused assignment. The hook never sends the raw prompt to a worker. Once Claude calls the team tool, the server schedules the handoff automatically. If review fails after an edit, Claude gets a partial result with the original writer's report and can verify locally. An edit is never automatically repeated.
 
 ## Start on your Mac
 
@@ -15,7 +25,7 @@ From the project you want Claude to work on, run
 Then try
 
 ```text
-/dictator:run Fix the failing save/load tests. Have Codex implement the fix, Antigravity review it, and verify it yourself.
+Fix the failing save/load tests and verify the fix.
 ```
 
 You can also use ordinary `claude` after installation. The startup instructions and skills load with the plugin. The `dictator` launcher additionally selects Claude's auto permission mode and pre-approves only the four team tools for that session. Trust prompts, managed policies and provider restrictions can still apply. If auto mode is unavailable, try `~/.local/bin/dictator --permission-mode acceptEdits`.
@@ -42,7 +52,9 @@ For an unattended run, use `~/.local/bin/dictator -p "Review the current diff wi
 
 ## What runs
 
-The plugin exposes four local MCP tools called `delegate`, `result`, `cancel` and `doctor`. Claude starts jobs in the project directory, can work independently while they run, and retrieves reports by ID. Each server allows two simultaneous reviews or one exclusive edit job. This lock covers workers in that session only. The default timeout is 15 minutes, adjustable per job from 10 seconds to one hour. The latest 24 jobs stay in server memory. Closing the session stops active local worker processes. Partial edits remain on disk for inspection.
+The plugin exposes four local MCP tools called `delegate`, `result`, `cancel` and `doctor`. Claude starts jobs in the project directory, can work independently while they run, and retrieves reports by ID. Each server allows two simultaneous reviews or one exclusive edit job. This lock covers workers in that session only. The default timeout is 15 minutes per worker, adjustable from 10 seconds to one hour. The latest 24 jobs stay in server memory. Closing the session stops active local worker processes. Partial edits remain on disk for inspection.
+
+The default `worker` is `auto`. A review returns two job IDs. An edit requires a relative `scope` array and returns one ID covering both phases. Its final result has a `report` from Codex and a nested `review` from Antigravity when available. Specify `codex` or `antigravity` to skip the second worker, or `both` for two reviews with the same brief.
 
 Codex uses ephemeral noninteractive sessions, its read-only or workspace-write sandbox, and no approval requests. Codex may require a Git repository or a trusted project. Antigravity uses plan mode for reviews, auto mode for edits and requests the terminal sandbox. CLI features depend on platform, account and local policy. Edit scopes are worker instructions, not filesystem isolation. Review the actual changes. Claude is instructed to preserve existing edits, avoid secrets and verify the work.
 

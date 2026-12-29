@@ -43,6 +43,17 @@ else:
     print(json.dumps({"event": "step_update", "step_update": "omit internal text"}))
 task = text.split("Assignment from Claude:\n", 1)[1]
 assert task not in args
+if "Independently verify the implementation in" in text:
+    assert name == "agy" and "Review only." in text
+    assert Path("fix.txt").read_text() == "codex"
+    assert "codex private report" not in text
+    task = "wait" if task == "write-slow-review" else "checked after edit"
+elif task in ("write", "write-slow-review"):
+    assert '["fix.txt"]' in text
+    Path("fix.txt").write_text(name)
+    task = "private report"
+if task == "roles":
+    assert ("Focus on correctness" if name == "codex" else "Focus on user-visible") in text
 if task == "wait":
     Path(name + ".pid").write_text(str(os.getpid()))
     time.sleep(50)
@@ -59,9 +70,6 @@ if task == "break":
     sys.exit(4)
 if task == "empty":
     sys.exit(0)
-if task == "write":
-    assert '["fix.txt"]' in text
-    Path("fix.txt").write_text(name)
 if task == "deny":
     print("tool was denied by policy", file=sys.stderr)
 reply = "READY" if "Respond with just READY." in task else name + " " + task
