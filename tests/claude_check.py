@@ -46,10 +46,10 @@ async def handshake(launcher, project, env):
             if servers and servers[0]["status"] == "connected":
                 break
         assert len(servers) == 1 and servers[0]["status"] == "connected", status
-        assert {t["name"] for t in servers[0]["tools"]} == {"delegate", "result", "doctor", "cancel"}
+        assert {t["name"] for t in servers[0]["tools"]} == {"delegate", "result", "doctor", "cancel", "usage"}
         assert Path(servers[0]["config"]["args"][-1]).resolve() == project
         assert sum(h.startswith("SessionStart") for h in hooks) == 1, hooks
-        print(launcher.name, "passed: auto, five skills, one session hook and four connected tools")
+        print(launcher.name, "passed: auto, six skills, one session hook and five connected tools")
     finally:
         proc.stdin.close()
         try:

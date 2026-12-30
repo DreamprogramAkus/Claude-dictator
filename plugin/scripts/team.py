@@ -8,6 +8,9 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from workers import Team, doctor
+from routing import SKIP, eligible, monitor
+from usage import dashboard
+import sqlite3
 
 VERSION = json.loads((HERE.parent / ".claude-plugin/plugin.json").read_text())["version"]
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -20,7 +23,7 @@ def tool(name, description, properties, required=()):
 
 
 TOOLS = [
-    tool("delegate", "Distribute a project task. Auto (default) runs complementary reviews in parallel, "
+    tool("delegate", "For changes, specify mode edit, worker auto and scope. Read-only reviews run in parallel, "
          "or a scoped Codex edit followed automatically by Antigravity review under one ID. "
          "Explicit workers skip the automatic handoff. Collect reports via result.", {
              "worker": {"type": "string", "enum": ["auto", "codex", "antigravity", "both"],
@@ -40,6 +43,9 @@ TOOLS = [
          }),
     tool("cancel", "Stop a running job in this session. Existing file changes remain.",
          {"id": {"type": "string"}}, ("id",)),
+    tool("usage", "Show persisted worker outcomes and reported token counts.", {
+        "days": {"type": "integer", "minimum": 1, "maximum": 90},
+        "all_projects": {"type": "boolean", "default": False}}),
     tool("doctor", "Check project path, CLI versions and local login status without running inference.", {}),
 ]
 
@@ -52,10 +58,23 @@ def response(data, error=False):
 async def invoke(team, params):
     name = params.get("name")
     args = params.get("arguments", {})
+    if name == "delegate" and isinstance(args, dict) and "paths" in args:
+        args = args.copy()
+        paths = args.pop("paths")
+        if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+            return response({"error": "Use a list of relative paths."}, True)
+        if args.get("mode") == "edit":
+            if "scope" in args:
+                return response({"error": "Supply scope or paths, not both."}, True)
+            args["scope"] = paths
+        elif isinstance(args.get("task"), str):
+            args["task"] += "\nReview targets: " + json.dumps(paths)
     schema = next((t["inputSchema"] for t in TOOLS if t["name"] == name), None)
     if not schema or not isinstance(args, dict) or args.keys() - schema["properties"].keys():
         return response({"error": "Unknown tool or invalid arguments."}, True)
     try:
+        if name == "usage":
+            return response(dashboard(team.root, **args))
         if name == "doctor":
             return response(await doctor(team.root))
         if name == "delegate":
@@ -64,7 +83,7 @@ async def invoke(team, params):
         if name == "result":
             return response(await team.result(**args))
         return response(await team.cancel(**args))
-    except (TypeError, ValueError, OSError, RuntimeError) as exc:
+    except (TypeError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
         return response({"error": str(exc)}, True)
 
 
@@ -142,13 +161,13 @@ def route(event):
     prompt = event.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip() or prompt.lstrip().startswith("/"):
         return None
-    if event.get("permission_mode") == "plan" or event.get("agent_id"):
+    if not eligible(event) or SKIP.search(prompt):
         return None
     return {"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
         "additionalContext": (
-            "For substantive project work, automatically invoke dictator:run and delegate "
-            "with worker auto after checking scope. No need to ask for delegation approval. "
+            "For substantive project work, invoke dictator:run and delegate BEFORE local implementation "
+            "with worker auto, mode edit and narrow scope for requested changes. Codex implements the main task. A review cannot substitute for implementation. Collect result by ID, then verify. "
             "A scoped edit includes independent review. For review or diagnosis use review mode. "
             "Honor solo requests, provider choices, privacy limits and prior approval gates. "
             "Handle small tasks, non-project questions and status updates directly. "
@@ -161,13 +180,18 @@ def main(args):
                                                 "additionalContext": (HERE / "brief.md").read_text()}}))
     elif args == ["route"]:
         event = json.load(sys.stdin)
-        print(json.dumps(route(event) or {}))
+        result = monitor(event)
+        if event.get("hook_event_name", "UserPromptSubmit") == "UserPromptSubmit":
+            result = {**(result or {}), **(route(event) or {})}
+        print(json.dumps(result or {}))
+    elif args == ["usage"]:
+        print(json.dumps(dashboard(Path.cwd(), all_projects=True), indent=2))
     elif args == ["doctor"]:
         print(json.dumps(asyncio.run(doctor(Path.cwd())), indent=2))
     elif len(args) == 2 and args[0] == "serve":
         asyncio.run(serve(args[1]))
     else:
-        raise SystemExit("Usage: team.py doctor | context | route | serve PROJECT")
+        raise SystemExit("Usage: team.py usage | doctor | context | route | serve PROJECT")
 
 
 if __name__ == "__main__":

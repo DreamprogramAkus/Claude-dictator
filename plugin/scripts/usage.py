@@ -1,0 +1,94 @@
+"""Per-user worker receipts. Never store prompts, file contents or replies."""
+import os
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+import time
+
+
+@contextmanager
+def database():
+    root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    folder = root / "plugins/data/dictator-skills-dir"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = folder / "usage.sqlite"
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+    db = sqlite3.connect(path, timeout=2)
+    try:
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS runs (
+                id TEXT PRIMARY KEY, project TEXT, worker TEXT, mode TEXT, started REAL,
+                status TEXT, seconds REAL, input INTEGER, output INTEGER, note TEXT)""")
+            yield db
+    finally:
+        db.close()
+
+
+def record(job, root):
+    data = job.details
+    tokens = data.get("tokens", {})
+    error = data.get("error", "").lower()
+    note = ""
+    if "empty response" in error:
+        note = "empty response"
+    elif "login" in error or "signed in" in error:
+        note = "check login"
+    elif "warning" in data:
+        note = "check denials"
+    elif error:
+        note = "CLI error"
+    try:
+        with database() as db:
+            db.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       (job.id, str(root), job.provider, job.mode, job.wall_start, job.status,
+                        job.view()["seconds"], tokens.get("input_tokens"), tokens.get("output_tokens"), note))
+            db.execute("DELETE FROM runs WHERE started < ?", (time.time()-90*86400,))
+    except (OSError, sqlite3.Error):
+        data["logging_error"] = "Cannot save the usage receipt."
+
+
+def dashboard(root, days=7, all_projects=False):
+    if type(days) != int or not 1 <= days <= 90 or type(all_projects) != bool:
+        raise ValueError("Choose 1–90 days and a boolean all_projects flag.")
+    where = " WHERE started >= ?"
+    params = [time.time()-days*86400]
+    if not all_projects:
+        where += " AND project=?"
+        params.append(str(root))
+    with database() as db:
+        db.row_factory = sqlite3.Row
+        counts = db.execute("""SELECT worker, mode, status, count(*) AS jobs, round(sum(seconds),1) AS seconds,
+            count(input) AS metered_jobs, sum(input) AS input_tokens, sum(output) AS output_tokens
+            FROM runs""" + where + " GROUP BY worker,mode,status ORDER BY worker,mode,status", params)
+        totals = [dict(row) for row in counts]
+        recent = db.execute("""SELECT datetime(started,'unixepoch','localtime') AS local_time, id,
+            project, worker, mode, status, seconds, input, output, note FROM runs""" + where +
+            " ORDER BY started DESC LIMIT 20", params)
+        rows = [dict(row) for row in recent]
+    for row in rows:
+        row["project"] = Path(row["project"]).name
+    return {"days": days, "totals": totals, "recent": rows,
+            "note": "CLI-reported tokens only. Null means unknown. Running entries can be stale after a crash. No account quota or cost estimate."}
+
+
+def render(data):
+    """Compact terminal dashboard, usable without a model request."""
+    def cell(value):
+        if value is None:
+            return "—"
+        return "".join(c for c in str(value) if c.isprintable())
+
+    def table(rows, fields):
+        cells = [list(fields.values())] + [[cell(row[k]) for k in fields] for row in rows]
+        widths = [max(map(len, column)) for column in zip(*cells)]
+        return "\n".join("  ".join(v.ljust(w) for v, w in zip(row, widths)).rstrip() for row in cells)
+
+    title = f"Dictator · last {data['days']} days · all projects"
+    if not data["totals"]:
+        return title + "\nNo recorded worker jobs yet."
+    totals = table(data["totals"], dict(worker="Worker", mode="Task", status="Outcome", jobs="Jobs",
+                   metered_jobs="Metered", seconds="Seconds", input_tokens="Input", output_tokens="Output"))
+    recent = table(data["recent"], dict(local_time="Started", project="Project", worker="Worker",
+                   mode="Task", status="Outcome", seconds="Sec", input="In", output="Out", note="Note"))
+    return "\n\n".join((title, totals, recent, data["note"]))

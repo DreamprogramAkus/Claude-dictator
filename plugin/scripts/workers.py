@@ -8,6 +8,8 @@ import signal
 import time
 from uuid import uuid4
 
+from usage import record
+
 HOME = Path.home()
 PROGRAM = {"codex": "codex", "antigravity": "agy", "claude": "claude"}
 AUTH = {
@@ -98,11 +100,15 @@ def request(provider, mode, task, scope, focus=""):
         brief += "Review only. Do not change files or run commands with side effects.\n"
     else:
         brief += "Edit only these relative files or directories: " + json.dumps(scope) + ".\n"
+    if provider == "antigravity" and mode == "review":
+        brief += ("Use native file search and file reading tools only. Do not invoke Bash, "
+                  "terminal commands or request approvals. If blocked, return a text report "
+                  "identifying the limitation and what remains unchecked.\n")
     prompt = brief + focus + "\nAssignment from Claude:\n" + task
     path = locate(provider)
     if provider == "codex":
         policy = "workspace-write" if mode == "edit" else "read-only"
-        args = [path, "--ask-for-approval", "never", "exec", "--ephemeral",
+        args = [path, "--ask-for-approval", "never", "exec", "--ephemeral", "--json",
                 "--sandbox", policy, "--color", "never", "-"]
         return args, prompt.encode()
     policy = "auto" if mode == "edit" else "plan"
@@ -121,28 +127,41 @@ def clip(s):
     return s
 
 
-async def read_stdout(stream, provider):
-    if provider == "codex":
-        buf = bytearray()
-        while chunk := await stream.read(65536):
-            buf.extend(chunk)
-            if len(buf) > MAX_WIRE:
-                raise ValueError("Codex response exceeded 4 MiB.")
-        return clip(buf.decode(errors="replace")), ""
-    # Discard intermediate events, including command output and reasoning.
-    final = {}
+async def read_stdout(stream, provider, details):
+    # Consume structured final messages only. Ignore tool transcripts and reasoning.
+    final, reply, error, completed = {}, "", "", False
     while line := await stream.readline():
         try:
             event = json.loads(line)
         except (UnicodeError, json.JSONDecodeError):
             continue
-        if isinstance(event, dict) and event.get("event") == "result":
-            final = event.get("result")
-    if not isinstance(final, dict) or not final:
-        return "", "No Antigravity result event."
-    if final.get("status") != "SUCCESS":
-        return "", clip(str(final.get("error") or final.get("status") or "Unknown agy failure."))
-    reply = final.get("response")
+        if not isinstance(event, dict):
+            continue
+        if provider == "codex":
+            kind, item = event.get("type"), event.get("item") or {}
+            if kind == "item.completed" and item.get("type") == "agent_message":
+                reply = item.get("text")
+            elif kind == "turn.completed":
+                completed = True
+                final = event
+            elif kind == "turn.failed":
+                error = str((event.get("error") or {}).get("message") or "Codex turn failed")
+        elif event.get("event") == "result":
+            final = event.get("result") or {}
+    if provider == "antigravity":
+        if not final:
+            return "", "No Antigravity result event."
+        completed = final.get("status") == "SUCCESS"
+        if not completed:
+            error = str(final.get("error") or final.get("status") or "Antigravity failure")
+        reply = final.get("response")
+    metrics = final.get("usage") or {}
+    tokens = {k: metrics[k] for k in ("input_tokens", "output_tokens", "cached_input_tokens")
+              if type(metrics.get(k)) is int and 0 <= metrics[k] < 2**63}
+    if tokens:
+        details["tokens"] = tokens
+    if not completed or error:
+        return "", clip(error or "Missing completed turn.")
     return (clip(reply) if isinstance(reply, str) else ""), ""
 
 
@@ -173,7 +192,7 @@ async def terminate(proc):
     await proc.wait()
 
 
-async def exchange(proc, data, provider):
+async def exchange(proc, data, provider, details):
     async def send():
         try:
             proc.stdin.write(data)
@@ -183,7 +202,7 @@ async def exchange(proc, data, provider):
         finally:
             proc.stdin.close()
 
-    results = await asyncio.gather(send(), read_stdout(proc.stdout, provider),
+    results = await asyncio.gather(send(), read_stdout(proc.stdout, provider, details),
                                    read_diagnostics(proc.stderr), proc.wait())
     _, (reply, error), (diag, denied), rc = results
     if rc or error or not reply:
@@ -199,6 +218,7 @@ class Job:
         self.id = uuid4().hex[:12]
         self.provider, self.mode, self.scope = provider, mode, scope
         self.timeout = timeout
+        self.wall_start = time.time()
         self.started = time.monotonic()
         self.ended = None
         self.status = "running"
@@ -231,13 +251,25 @@ class Job:
                  "writer's goal. Do not implement it or change anything.\n")
         try:
             argv, payload = request("antigravity", "review", task, None, focus)
-            self.reviewer.handle = asyncio.create_task(self.reviewer.run(root, argv, payload))
-            await self.reviewer.handle
-            # Only the parent ID is an addressable job in this server.
-            review = self.reviewer.view()
-            del review["id"]
+            async def collect():
+                self.reviewer.handle = asyncio.create_task(self.reviewer.run(root, argv, payload))
+                await self.reviewer.handle
+                result = self.reviewer.view()
+                del result["id"]
+                return result
+
+            review = await collect()
+            if (not self.stop_requested and review["status"] == "failed"
+                    and review.get("error", "").strip() == "Empty response."):
+                # Only retry a blank review. Never repeat writes or a denied operation.
+                self.details["initial_review"] = review
+                self.reviewer = Job("codex", "review", None, self.timeout)
+                argv, payload = request("codex", "review", task, None, focus)
+                review = await collect()
         except (ValueError, OSError) as exc:
-            review = {"worker": "antigravity", "status": "unavailable", "error": str(exc)}
+            review = {"worker": self.reviewer.provider, "status": "unavailable", "error": str(exc)}
+            self.reviewer.status = "unavailable"
+            record(self.reviewer, root)
         self.details["review"] = review
         self.status = "completed" if review["status"] == "completed" else "partial"
         if self.stop_requested:
@@ -245,6 +277,7 @@ class Job:
         self.ended = time.monotonic()
 
     async def run(self, root, args, data):
+        record(self, root)
         try:
             if self.stop_requested:
                 raise asyncio.CancelledError
@@ -254,7 +287,7 @@ class Job:
                 stderr=asyncio.subprocess.PIPE, limit=MAX_WIRE, start_new_session=True)
             if self.stop_requested:
                 raise asyncio.CancelledError
-            reply, denied = await asyncio.wait_for(exchange(self.proc, data, self.provider), self.timeout)
+            reply, denied = await asyncio.wait_for(exchange(self.proc, data, self.provider, self.details), self.timeout)
             self.status = "completed"
             self.details["report"] = reply
             if denied:
@@ -272,6 +305,7 @@ class Job:
             if self.mode == "edit":
                 self.details["verify"] = "Inspect the diff and run checks. Partial edits may remain even after failure."
             self.ended = time.monotonic()
+            record(self, root)
 
     async def stop(self):
         # Do not interrupt subprocess creation before we have its process group.
@@ -287,11 +321,13 @@ class Job:
 class Team:
     def __init__(self, root):
         self.root = Path(root).resolve(strict=True)
-        if not self.root.is_dir() or self.root in (Path("/"), HOME):
+        if not self.root.is_dir():
             raise ValueError("Start Claude inside a project folder.")
         self.jobs = {}
 
     def delegate(self, worker="auto", task=None, mode="review", scope=None, timeout=900):
+        if self.root in (Path("/"), HOME):
+            raise ValueError("Launch Claude from the project folder to delegate. Usage and doctor still work here.")
         if worker not in (*PROVIDERS, "both", "auto") or mode not in ("review", "edit"):
             raise ValueError("Choose auto, codex, antigravity or both, and review or edit.")
         if not isinstance(task, str) or not task.strip() or len(task) > 16000 or "\0" in task:
@@ -330,6 +366,7 @@ class Team:
                 del self.jobs[job.id]
         started = []
         for name in providers:
+            job = Job(name, mode, scope, timeout)
             focus = ""
             if worker == "auto" and mode == "review":
                 focus = ("Focus on correctness, failure paths, data flow and regressions.\n"
@@ -338,9 +375,10 @@ class Team:
             try:
                 args, data = request(name, mode, task, scope, focus)
             except ValueError as exc:
-                started.append({"worker": name, "status": "unavailable", "error": str(exc)})
+                job.status = "unavailable"
+                record(job, self.root)
+                started.append({"worker": name, "mode": mode, "status": "unavailable", "error": str(exc)})
                 continue
-            job = Job(name, mode, scope, timeout)
             self.jobs[job.id] = job
             if automatic_edit:
                 job.handle = asyncio.create_task(job.implement_and_review(self.root, args, data, task))

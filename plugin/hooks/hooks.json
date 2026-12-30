@@ -21,6 +21,41 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"${CLAUDE_PLUGIN_ROOT}/scripts/team.py\" route",
+            "timeout": 5
+          }
+        ],
+        "matcher": "^(Read|Grep|Glob|Bash|Agent|Edit|MultiEdit|Write|NotebookEdit|mcp__plugin_dictator_team__(delegate|result|cancel))$"
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"${CLAUDE_PLUGIN_ROOT}/scripts/team.py\" route",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"${CLAUDE_PLUGIN_ROOT}/scripts/team.py\" route",
+            "timeout": 5
+          }
+        ],
+        "matcher": "^(Edit|Write|MultiEdit|NotebookEdit|Bash)$"
+      }
     ]
   }
 }

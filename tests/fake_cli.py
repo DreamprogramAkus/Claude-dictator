@@ -44,11 +44,14 @@ else:
 task = text.split("Assignment from Claude:\n", 1)[1]
 assert task not in args
 if "Independently verify the implementation in" in text:
-    assert name == "agy" and "Review only." in text
+    assert "Review only." in text
     assert Path("fix.txt").read_text() == "codex"
     assert "codex private report" not in text
+    if task == "write-empty-review" and name == "agy":
+        print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":""}}))
+        sys.exit(0)
     task = "wait" if task == "write-slow-review" else "checked after edit"
-elif task in ("write", "write-slow-review"):
+elif task in ("write", "write-slow-review", "write-empty-review"):
     assert '["fix.txt"]' in text
     Path("fix.txt").write_text(name)
     task = "private report"
@@ -76,7 +79,9 @@ reply = "READY" if "Respond with just READY." in task else name + " " + task
 if task == "long":
     reply = "x" * 20000 + "conclusion"
 if name == "codex":
-    print(reply)
+    assert "--json" in args
+    print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": reply}}))
+    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 111, "output_tokens": 22}}))
 else:
     status = "ERROR" if task == "error" else "SUCCESS"
     print(json.dumps({"event": "result", "result": {"status": status, "response": reply, "error": "oops"}}))

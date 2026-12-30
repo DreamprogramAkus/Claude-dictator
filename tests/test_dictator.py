@@ -60,6 +60,15 @@ class WorkerTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["status"], "failed")
         self.assertNotIn("review", job)
 
+    async def test_empty_review_falls_back_once(self):
+        job, = await self.collect(self.start("auto", "write-empty-review", mode="edit", scope=["fix.txt"]))
+        self.assertEqual(job["status"], "completed", job)
+        self.assertEqual(job["initial_review"]["worker"], "antigravity")
+        self.assertEqual(job["review"]["worker"], "codex")
+        self.assertEqual(job["review"]["mode"], "review")
+        from usage import dashboard
+        self.assertEqual(sorted(j["mode"] for j in dashboard(self.demo)["recent"]), ["edit","review","review"])
+
     async def test_missing_reviewer_keeps_writer_result(self):
         with patch.dict(os.environ, {"DICTATOR_AGY": str(self.home / "missing")}):
             job, = await self.collect(self.start("auto", "write", mode="edit", scope=["fix.txt"]))
@@ -185,6 +194,17 @@ class LauncherTests(Fixture, unittest.TestCase):
         self.assertNotIn("--allowedTools", args)
         self.assertEqual(args[-2:], ["plan", "inspect"])
 
+    def test_upgrade_retains_old_copy(self):
+        folder = self.config / "skills/dictator"
+        (folder / ".claude-plugin").mkdir(parents=True)
+        (folder / ".claude-plugin/plugin.json").write_text('{"name":"dictator"}')
+        (folder / "note").write_text("original")
+        self.launch("--upgrade")
+        self.assertEqual(folder.resolve(), ROOT/"plugin")
+        backup, = self.config.glob("plugins/data/dictator-skills-dir/backups/*/dictator/note")
+        self.assertEqual(backup.read_text(), "original")
+        self.assertIn("No recorded", self.launch("--usage").stdout)
+
     def test_install_uninstall(self):
         plugin = self.config / "skills/dictator"
         self.launch("--install")
@@ -211,7 +231,7 @@ class LauncherTests(Fixture, unittest.TestCase):
         self.assertFalse(route("/dictator:doctor"))
         self.assertFalse(route("fix this", permission_mode="plan"))
         self.assertFalse(route("fix this", agent_id="subtask"))
-        prompt = "修复存档失败。Do not expose this private text."
+        prompt = "修复存档失败。ExampleProjectAlpha."
         hook = route(prompt, permission_mode="auto")["hookSpecificOutput"]
         self.assertEqual(hook["hookEventName"], "UserPromptSubmit")
         self.assertIn("dictator:run", hook["additionalContext"])
@@ -251,7 +271,7 @@ class StdioTests(Fixture, unittest.IsolatedAsyncioTestCase):
         response = await self.rpc("initialize", protocolVersion="2025-06-18")
         self.assertEqual(response["protocolVersion"], "2025-06-18")
         tools = (await self.rpc("tools/list"))["tools"]
-        self.assertEqual(set(t["name"] for t in tools), {"doctor", "delegate", "result", "cancel"})
+        self.assertEqual(set(t["name"] for t in tools), {"doctor", "delegate", "result", "cancel", "usage"})
         await self.call("delegate", True, worker="codex", task="bad", cwd="/tmp")
         await self.call("delegate", True, worker="both", mode="edit", task="bad")
         reply = await self.call("delegate", worker="both", task="check")

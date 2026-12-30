@@ -7,17 +7,19 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import sqlite3
 
 BASE = Path(__file__).resolve().parent
 PLUGIN = BASE / "plugin"
 sys.path.insert(0, str(PLUGIN / "scripts"))
 sys.dont_write_bytecode = True
+from usage import dashboard, render
 from workers import AUTH, Team, check, doctor, locate
 
 CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
 LINKS = {CONFIG / "skills/dictator": PLUGIN,
          Path.home() / ".local/bin/dictator": BASE / "dictator"}
-TOOLS = ["mcp__plugin_dictator_team__" + name for name in ("delegate", "result", "cancel", "doctor")]
+TOOLS = ["mcp__plugin_dictator_team__" + name for name in ("delegate", "result", "cancel", "doctor", "usage")]
 
 
 def installed(dest, src):
@@ -85,7 +87,40 @@ async def smoke():
             await team.close()
 
 
+def upgrade():
+    """Keep a recoverable copy when migrating an older Finder installation."""
+    dest = CONFIG / "skills/dictator"
+    if dest.is_symlink() or not dest.exists():
+        install()
+        return
+    manifest = dest / ".claude-plugin/plugin.json"
+    if not manifest.is_file() or json.loads(manifest.read_text()).get("name") != "dictator":
+        raise SystemExit("Unrecognized directory. Kept the existing files.")
+    launcher = Path.home() / ".local/bin/dictator"
+    if os.path.lexists(launcher) and not installed(launcher, BASE / "dictator"):
+        raise SystemExit("Existing launcher belongs to another installation. No changes.")
+    backups = CONFIG / "plugins/data/dictator-skills-dir/backups"
+    backups.mkdir(mode=0o700, parents=True, exist_ok=True)
+    backup = Path(tempfile.mkdtemp(dir=backups)) / "dictator"
+    dest.rename(backup)
+    try:
+        install()
+    except BaseException:
+        if installed(dest, PLUGIN):
+            dest.unlink()
+        if not os.path.lexists(dest):
+            backup.rename(dest)
+        raise
+    print("Previous plugin retained at", backup)
+
+
 def main(args):
+    if args == ["--usage"]:
+        print(render(dashboard(Path.cwd(), all_projects=True)))
+        return
+    if args == ["--upgrade"]:
+        upgrade()
+        return
     if args == ["--doctor"]:
         print(json.dumps(asyncio.run(doctor(Path.cwd())), indent=2))
         return
@@ -101,6 +136,8 @@ def main(args):
     if args == ["--help"]:
         print("""Usage: dictator [Claude Code options] [prompt]
 Run inside your project. Default mode is auto. Use --permission-mode acceptEdits if preferred.
+  --usage       Show the local seven-day worker dashboard
+  --upgrade     Back up a copied installation and link this checkout
   --doctor      Check installed CLIs and sign-in status
   --smoke       Send one tiny live request to each worker in a blank temporary repo (uses quota)
   --login       Run the providers' interactive logins only where needed
@@ -137,5 +174,5 @@ Other arguments pass directly to Claude Code.""")
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, sqlite3.Error) as exc:
         raise SystemExit(str(exc))
