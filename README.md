@@ -2,31 +2,34 @@
 
 Claude Code leads the task, makes routine decisions, assigns work to your existing Codex and Google Antigravity CLIs, then checks the result. Use ordinary language. The plugin works with your project instructions and existing skills, including Workbench if present.
 
-## Upgrading to 2.2
+## Upgrading to 2.3
 
-Run `./dictator --upgrade` from this checkout and start a new Claude session. The upgrade preserves a manually copied plugin in a backup under your personal plugin data folder and links this checkout. Keep the checkout in place. If the plugin is already linked, updating the checkout and reopening Claude is enough.
+Run `./dictator --upgrade` from this checkout and start a new Claude session. The upgrade preserves a manually copied plugin in a backup under your personal plugin data folder and links this checkout. Keep the checkout in place. If the plugin is already linked, updating the checkout and reopening Claude is enough. Sessions that are already open keep their old team server until you restart them, so let running jobs finish first.
 
 ## Automatic distribution
 
 | Ask Claude | What happens |
 | --- | --- |
-| “Fix the save corruption bug and add a regression test.” | Claude scopes the change. Codex implements it. After Codex responds successfully, the server sends Antigravity to review the resulting files. Claude checks both reports and tests the change. |
-| “Find out why gameplay stutters when loading a level.” | Codex investigates code paths while Antigravity looks for user-visible edge cases and gaps in testing. Claude reconciles their findings. |
+| “Fix the save corruption bug and add a regression test.” | Claude scopes the change and Codex implements it in the background. Claude keeps working, then checks the diff and tests it while an independent review runs. |
+| “Make the button a little smaller.” | Claude does it directly. |
+| “Find out why gameplay stutters when loading a level.” | Claude investigates first. For a long search it can send Codex a focused question and keep going. |
 | “Work solo on this” or “Use only Codex” | Claude follows your provider choice. Quick questions and status updates stay with Claude. |
 
-On each normal prompt the plugin gives Claude a routing instruction. Claude checks whether the task is safe to share, then prepares a focused assignment. The hook never sends the raw prompt to a worker. Once Claude calls the team tool, the server schedules the handoff automatically. If Antigravity returns an empty automatic review or reports exhausted individual quota, a fresh read-only Codex process gets one attempt. Both receipts remain visible. Other failures return partial results to Claude for local verification. An edit is never automatically repeated.
+On each normal prompt the plugin gives Claude a routing instruction. Claude checks whether the task is safe to share, then prepares a focused assignment. The hook never sends the raw prompt to a worker. An edit is never automatically repeated.
 
-### Completion and quota handling in 2.2
+### Waiting, reviews and quota
 
-After dispatch Claude calls `result` once with the job IDs and no `wait`. The server waits on worker completion and returns the final reports together, including post-edit review. This uses an open tool call within the active session. If a client timeout interrupts it, collect the same IDs again. Explicit `wait` values from 0 to 30 still request a bounded status check. Omitting IDs lists jobs immediately.
+`delegate` returns at once with job IDs and a `wait` command. Claude runs that command in the background, continues with other work or ends its turn, and Claude Code notifies it when the jobs end. It then calls `result` once for the reports. The command only reads local job receipts. It exits when the jobs end or their session closes. Claude Code may ask you to approve it the first time, depending on your permission mode. One-shot (`-p`) and SDK sessions stop their workers when the turn ends, so they get no `wait` command and use a blocking `result` call instead. Explicit `wait` values from 0 to 30 on `result` still request a bounded status check. Omitting IDs lists jobs immediately.
 
-On an individual quota error the server stores an Antigravity reset timestamp locally (15 minutes if unspecified, capped at one day). During that window automatic edits get a fresh read-only Codex review, and automatic investigations use Codex alone. Explicit provider choices remain unchanged. A successful Antigravity job clears the pause early. Other errors and denials never trigger a quota retry.
+Codex reports as soon as its edit is done. Claude requests one independent review after all Codex changes of a request, with Codex and Antigravity in parallel.
+
+On an individual quota error the server stores an Antigravity reset timestamp locally (15 minutes if unspecified, capped at one day). During that window automatic reviews use Codex alone. Explicit provider choices remain unchanged. A successful Antigravity job clears the pause early. Other errors and denials never trigger a retry.
 
 ### How the checks work
 
-Dictator 2.1 routes project edits to Codex even on brief prompts like “yes” or “a little smaller”. A completed edit keeps Codex responsible for later fixes. Claude verifies the diff and sends a new scoped assignment only for outstanding work. After three investigation calls without a worker, Claude gets one reminder to send unresolved debugging questions to Codex. This may use more provider quota. Claude assigns the implementation and tests with `worker: auto`, `mode: edit` and a narrow scope. If the writer fails, times out or is unavailable, Claude can inspect partial changes and recover locally within existing permissions. A cancelled job does not unlock local writes.
+Claude can change up to 5 edits and 60 lines per prompt itself. A hook holds larger changes and asks Claude to assign them to Codex with `worker: auto`, `mode: edit` and a narrow scope. While Codex works, Claude can still make small edits outside that scope. Files outside the project are not counted. After 12 investigation calls without a worker, Claude gets one reminder that Codex can help. If the writer fails, times out or is unavailable, Claude can inspect partial changes and recover locally within existing permissions. A cancelled job does not unlock large local writes. Running jobs stay tracked when you send new messages.
 
-The check covers Edit, Write, MultiEdit, NotebookEdit and common Bash writes such as redirection, patches, in-place edits and file operations. Shell matching is heuristic. Custom scripts may evade detection and quoted examples may trigger it. It is not a sandbox. A stop hook checks for uncollected jobs or an unreviewed change. It applies after a Codex edit, two local edits or a recognized task with at least one edit or three investigation calls. It can request one more turn. It never retries indefinitely or grants tool permissions.
+The check covers Edit, Write, MultiEdit, NotebookEdit and common Bash writes such as redirection, patches, in-place edits and file operations. Shell matching is heuristic. Custom scripts may evade detection and unusual quoting may trigger it. It is not a sandbox. A stop hook checks for uncollected jobs and for Codex edits or large local changes without a review. It lets the turn end while a background wait runs. It can request one more turn. It never retries indefinitely or grants tool permissions.
 
 Claude still chooses safe assignments. The hooks do not guarantee a model call or a successful review. Plan mode, solo and private requests, nested agents and unrelated slash commands skip the automatic checks. Use `DICTATOR_SOLO=1` to disable routing hooks for a session. Launch Claude from a project folder. From your home folder only diagnostics and history are available.
 
@@ -79,7 +82,7 @@ For an unattended run, use `~/.local/bin/dictator -p "Review the current diff wi
 
 The plugin exposes five local MCP tools called `delegate`, `result`, `cancel`, `usage` and `doctor`. Claude starts jobs in the project directory, can work independently while they run, and retrieves reports by ID. Each server allows two simultaneous reviews or one exclusive edit job. This lock covers workers in that session only. The default timeout is 15 minutes per worker, adjustable from 10 seconds to one hour. The latest 24 jobs stay in server memory. Closing the session stops active local worker processes. Partial edits remain on disk for inspection.
 
-The default `worker` is `auto`. An automatic review normally returns two job IDs. An edit requires a relative `scope` array and returns one ID covering both phases. Its final result has a `report` from Codex and a nested `review` from Antigravity when available. Specify `codex` or `antigravity` to skip the second worker, or `both` for two reviews with the same brief.
+The default `worker` is `auto`. An automatic review normally returns two job IDs. An edit requires a relative `scope` array and returns one Codex job. Specify `codex` or `antigravity` to pick the worker, or `both` for two reviews with the same brief.
 
 Codex uses ephemeral noninteractive sessions, its read-only or workspace-write sandbox, and no approval requests. Codex may require a Git repository or a trusted project. Antigravity uses plan mode for reviews, auto mode for edits and requests the terminal sandbox. CLI features depend on platform, account and local policy. Edit scopes are worker instructions, not filesystem isolation. Review the actual changes. Claude is instructed to preserve existing edits, avoid secrets and verify the work.
 

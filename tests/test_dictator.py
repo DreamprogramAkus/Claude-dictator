@@ -23,7 +23,8 @@ class Fixture:
         self.demo.mkdir()
         self.config = self.home / "claude config"
         env = dict(HOME=str(self.home), CLAUDE_CONFIG_DIR=str(self.config),
-                   ANTHROPIC_API_KEY="never-sent", EXTRA_PRIVATE_VALUE="also-private")
+                   ANTHROPIC_API_KEY="never-sent", EXTRA_PRIVATE_VALUE="also-private",
+                   CLAUDE_CODE_ENTRYPOINT="cli")
         for name in ("claude", "codex", "agy"):
             binary = self.home / name
             binary.symlink_to(ROOT / "tests/fake_cli.py")
@@ -55,48 +56,41 @@ class WorkerTests(Fixture, unittest.IsolatedAsyncioTestCase):
         jobs = await self.collect(ids)
         self.assertEqual([j.get("report") for j in jobs], ["codex barrier", "agy barrier"], jobs)
 
-    async def test_failed_writer_stops_automatic_review(self):
-        job, = await self.collect(self.start("auto", "break", mode="edit", scope=["fix.txt"]))
-        self.assertEqual(job["status"], "failed")
-        self.assertNotIn("review", job)
-
-    async def test_empty_review_falls_back_once(self):
-        job, = await self.collect(self.start("auto", "write-empty-review", mode="edit", scope=["fix.txt"]))
-        self.assertEqual(job["status"], "completed", job)
-        self.assertEqual(job["initial_review"]["worker"], "antigravity")
-        self.assertEqual(job["review"]["worker"], "codex")
-        self.assertEqual(job["review"]["mode"], "review")
+    async def test_edit_is_one_codex_job_without_a_review(self):
         from usage import dashboard
-        self.assertEqual(sorted(j["mode"] for j in dashboard(self.demo)["recent"]), ["edit","review","review"])
+        job, = await self.collect(self.start("auto", "write", mode="edit", scope=["fix.txt"]))
+        self.assertEqual((job["status"], job["report"]), ("completed", "codex private report"))
+        self.assertNotIn("review", job)
+        self.assertEqual([(r["worker"], r["mode"]) for r in dashboard(self.demo)["recent"]], [("codex", "edit")])
 
-    async def test_quota_fallback_and_cooldown(self):
+    async def test_quota_pauses_antigravity_for_automatic_reviews(self):
         from usage import dashboard, review_paused, quota_delay
         self.assertEqual(quota_delay("Individual quota reached. Resets in 14h38m0s."), 52680)
         self.assertEqual(quota_delay("Permission denied"), 0)
         self.assertEqual(quota_delay("Individual quota reached."), 900)
-        job, = await self.collect(self.start("auto", "write-quota", mode="edit", scope=["fix.txt"]))
-        self.assertEqual(job["status"], "completed", job)
-        self.assertEqual(job["review"]["report"], "codex checked after edit")
-        self.assertEqual(job["initial_review"]["worker"], "antigravity")
+        jobs = await self.collect(self.start("auto", "quota"))
+        self.assertEqual([j["status"] for j in jobs], ["completed", "failed"], jobs)
         self.assertTrue(review_paused())
         import time
         with patch("usage.time.time", return_value=time.time()+52681):
             self.assertFalse(review_paused())
-        job, = await self.collect(self.start("auto", "write", mode="edit", scope=["fix.txt"]))
-        self.assertIn("cooldown", job["review_fallback"])
-        self.assertEqual(job["review"]["worker"], "codex")
-        self.assertEqual([r["note"] for r in dashboard(self.demo)["recent"]
-                          if r["worker"] == "antigravity"], ["quota reached"])
         single, = await self.collect(self.start("auto", "roles"))
         self.assertEqual(single["worker"], "codex")
+        self.assertEqual([r["note"] for r in dashboard(self.demo)["recent"]
+                          if r["worker"] == "antigravity"], ["quota reached"])
         await self.collect(self.start("antigravity", "check"))
         self.assertFalse(review_paused())
 
-    async def test_no_review_retry_on_denial(self):
-        job, = await self.collect(self.start("auto", "write-denied", mode="edit", scope=["fix.txt"]))
-        self.assertEqual(job["status"], "partial")
-        self.assertNotIn("initial_review", job)
-        self.assertEqual(job["review"]["worker"], "antigravity")
+    async def test_wait_reports_a_job_whose_server_died(self):
+        from usage import database
+        id, = self.start(task="wait")
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        with database() as db:
+            db.execute("UPDATE live SET pid=? WHERE id=?", (gone.pid, id))
+        done = await asyncio.to_thread(subprocess.run, [sys.executable, SCRIPTS / "team.py", "wait", id],
+                                       capture_output=True, text=True, timeout=5)
+        self.assertIn("stopped", done.stdout)
 
     async def test_cancel_wait_and_rejoin(self):
         ids = self.start(task="wait")
@@ -110,29 +104,6 @@ class WorkerTests(Fixture, unittest.IsolatedAsyncioTestCase):
         again = asyncio.create_task(self.team.result(ids))
         await self.team.cancel(ids[0])
         self.assertEqual((await again)["jobs"][0]["status"], "cancelled")
-
-    async def test_missing_reviewer_keeps_writer_result(self):
-        with patch.dict(os.environ, {"DICTATOR_AGY": str(self.home / "missing")}):
-            job, = await self.collect(self.start("auto", "write", mode="edit", scope=["fix.txt"]))
-        self.assertEqual(job["status"], "partial", job)
-        self.assertEqual(job["review"]["status"], "unavailable")
-        self.assertEqual(job["report"], "codex private report")
-
-    async def test_auto_review_cancellation_and_exclusive_slot(self):
-        id, = self.start("auto", "write-slow-review", mode="edit", scope=["fix.txt"])
-        for _ in range(150):
-            if (self.demo / "agy.pid").exists():
-                break
-            await asyncio.sleep(0.02)
-        pid = int((self.demo / "agy.pid").read_text())
-        self.assertEqual(self.team.get(id).view()["phase"], "review")
-        with self.assertRaisesRegex(ValueError, "exclusive"):
-            self.start()
-        job = await self.team.cancel(id)
-        self.assertEqual(job["status"], "cancelled")
-        self.assertEqual(job["review"]["status"], "cancelled")
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
 
     async def test_untrusted_prompt_is_data(self):
         task = 'echo $(touch injected) && /exit\n"quoted" 你好'
@@ -280,15 +251,14 @@ class LauncherTests(Fixture, unittest.TestCase):
         self.assertNotIn(prompt, str(hook))
 
 
-class StdioTests(Fixture, unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.setup_fixture()
+class Stdio(Fixture):
+    async def serve(self, project, cwd=None):
+        self.count = 0
         self.proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-I", "-B", SCRIPTS / "team.py", "serve", str(self.demo),
+            sys.executable, "-I", "-B", SCRIPTS / "team.py", "serve", str(project), cwd=cwd,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE)
         self.addAsyncCleanup(self.close)
-        self.count = 0
 
     async def close(self):
         self.proc.stdin.close()
@@ -309,12 +279,63 @@ class StdioTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["isError"], is_error, result)
         return json.loads(result["content"][0]["text"])
 
-    async def test_single_completion_call(self):
-        batch = await self.call("delegate", task="write-quota", mode="edit", scope=["fix.txt"])
+
+class StartupTests(Stdio, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.setup_fixture()
+
+    async def test_missing_project_folder_uses_working_folder(self):
+        await self.serve(self.home / "removed", cwd=self.demo)
+        self.assertEqual((await self.call("doctor"))["workspace"], str(self.demo))
+        batch = await self.call("delegate", worker="codex", task="check")
+        self.assertEqual(batch["workspace"], str(self.demo))
+
+    async def test_temporary_session_folder_is_never_the_project(self):
+        spare = self.config / "spares/spare-abc"
+        spare.mkdir(parents=True)
+        await self.serve(spare, cwd=self.demo)
+        self.assertEqual((await self.call("doctor"))["workspace"], str(self.demo))
+
+    async def test_no_usable_folder_keeps_server_up_and_refuses_work(self):
+        spare = self.config / "spares/spare-abc"
+        spare.mkdir(parents=True)
+        await self.serve(self.home / "removed", cwd=spare)
+        error = await self.call("delegate", True, worker="codex", task="check")
+        self.assertIn("project folder", error["error"])
+
+
+class PrintModeTests(Stdio, unittest.IsolatedAsyncioTestCase):
+    async def test_one_shot_sessions_are_not_offered_a_background_wait(self):
+        # Ending the turn ends a -p session and its workers, so only a blocking result is safe.
+        self.setup_fixture()
+        with patch.dict(os.environ, CLAUDE_CODE_ENTRYPOINT="sdk-cli"):
+            await self.serve(self.demo)
+        self.assertNotIn("wait", await self.call("delegate", worker="codex", task="check"))
+
+
+class StdioTests(Stdio, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.setup_fixture()
+        await self.serve(self.demo)
+
+    async def test_background_wait_ends_with_the_job(self):
+        batch = await self.call("delegate", worker="codex", task="slow")
+        id = batch["jobs"][0]["id"]
+        waiter = await asyncio.create_subprocess_shell(
+            batch["wait"], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        # The server and Claude stay free while the job runs.
+        job, = (await self.call("result", ids=[id], wait=0))["jobs"]
+        self.assertEqual((job["status"], waiter.returncode), ("running", None))
+        out, _ = await asyncio.wait_for(waiter.communicate(), 8)
+        self.assertEqual(waiter.returncode, 0, out)
+        self.assertIn(id + " codex review completed", out.decode())
+        job, = (await self.call("result", ids=[id], wait=0))["jobs"]
+        self.assertEqual(job["report"], "codex slow")
+
+    async def test_result_without_wait_still_blocks_until_done(self):
+        batch = await self.call("delegate", worker="codex", task="slow")
         job, = (await self.call("result", ids=[batch["jobs"][0]["id"]]))["jobs"]
         self.assertEqual(job["status"], "completed")
-        self.assertEqual(job["review"]["report"], "codex checked after edit")
-        self.assertEqual(self.count, 2)
 
     async def test_mcp_roundtrip(self):
         response = await self.rpc("initialize", protocolVersion="2025-06-18")
@@ -339,7 +360,7 @@ class StdioTests(Fixture, unittest.IsolatedAsyncioTestCase):
         job, = (await self.call("result", ids=[id], wait=6))["jobs"]
         self.assertEqual(job["status"], "completed", job)
         self.assertEqual(job["report"], "codex private report")
-        self.assertEqual(job["review"]["report"], "agy checked after edit")
+        self.assertNotIn("review", job)
         self.assertEqual((self.demo / "fix.txt").read_text(), "codex")
 
     async def test_shutdown_cancels_jobs(self):

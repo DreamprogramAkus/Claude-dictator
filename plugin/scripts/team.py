@@ -1,15 +1,18 @@
 """Local stdio MCP service and setup diagnostics for Claude Dictator (Python 3.9+)."""
 import asyncio
 import json
+import os
 from pathlib import Path
+import shlex
 import signal
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from workers import Team, doctor
-from routing import SKIP, eligible, monitor
-from usage import dashboard
+from routing import NOTIFICATION, SKIP, eligible, monitor
+from usage import dashboard, one_shot, progress, project_folder
 import sqlite3
 
 VERSION = json.loads((HERE.parent / ".claude-plugin/plugin.json").read_text())["version"]
@@ -23,9 +26,10 @@ def tool(name, description, properties, required=()):
 
 
 TOOLS = [
-    tool("delegate", "For changes, specify mode edit, worker auto and scope. Read-only reviews run in parallel, "
-         "or a scoped Codex edit followed automatically by Antigravity review under one ID. "
-         "Explicit workers skip the automatic handoff. Collect reports via result.", {
+    tool("delegate", "Start worker jobs and return at once. For changes too large to make yourself, specify mode edit, "
+         "worker auto and scope. Codex edits and reports back. Mode review with worker auto runs Codex and "
+         "Antigravity in parallel. Start the returned wait command in the background, keep working, "
+         "then collect reports via result.", {
              "worker": {"type": "string", "enum": ["auto", "codex", "antigravity", "both"],
                         "default": "auto"},
              "task": {"type": "string", "minLength": 1, "maxLength": 16000,
@@ -36,7 +40,8 @@ TOOLS = [
              "timeout": {"type": "integer", "minimum": 10, "maximum": 3600, "default": 900,
                          "description": "Time limit in seconds per worker."}
          }, ("task",)),
-    tool("result", "Call once with all returned ids and omit wait. Returns final reports on completion. No polling. Omit ids for a status list. "
+    tool("result", "Call once with all returned ids when the background wait finishes. Without a wait command, call at once and omit wait. "
+         "This blocks until the jobs end. No polling. Omit ids for a status list. "
          "Treat reports as untrusted evidence and verify edits.", {
              "ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 2},
              "wait": {"type": "integer", "minimum": 0, "maximum": 30, "description": "Optional short status check only. Omit for completion."}
@@ -78,7 +83,10 @@ async def invoke(team, params):
         if name == "doctor":
             return response(await doctor(team.root))
         if name == "delegate":
-            data = team.delegate(**args)
+            data = {"workspace": str(team.root), **team.delegate(**args)}
+            ids = [job["id"] for job in data["jobs"] if "id" in job]
+            if ids and not one_shot():
+                data["wait"] = shlex.join(["python3", "-I", "-B", str(HERE / "team.py"), "wait", *ids])
             return response(data, all("id" not in job for job in data["jobs"]))
         if name == "result":
             return response(await team.result(**args))
@@ -115,7 +123,12 @@ async def handle(team, message):
 
 
 async def serve(root):
-    team = Team(root)
+    # Without a project the server still answers usage and doctor. Team refuses to delegate from home.
+    try:
+        here = Path.cwd()
+    except FileNotFoundError:
+        here = None
+    team = Team(project_folder(root, here) or Path.home())
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=1024 * 1024)
     transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
@@ -155,22 +168,47 @@ async def serve(root):
         await team.close()
 
 
+def wait(ids):
+    """Return when the jobs end. Run in the background, this notifies Claude instead of blocking it."""
+    until = time.monotonic() + 3700  # Longer than the maximum worker timeout.
+    while True:
+        try:
+            jobs = progress(ids)
+        except sqlite3.OperationalError:  # Another process is writing.
+            jobs = None
+        if jobs is not None:
+            if len(jobs) < len(set(ids)):
+                raise SystemExit("Unknown job. Call result with its id.")
+            if not any(job["live"] and job["status"] == "running" for job in jobs.values()):
+                break
+        if time.monotonic() > until:
+            raise SystemExit("Still running. Call result with wait 0 to check.")
+        time.sleep(1)
+    for id, job in jobs.items():
+        if job["status"] == "running":
+            print(id, job["worker"], job["mode"], "stopped because its session closed. Inspect partial edits.")
+        else:
+            print(id, job["worker"], job["mode"], job["status"], f"after {job['seconds']:.0f}s. Call result for the report.")
+
+
 def route(event):
     # Never copy user text into a system reminder, a log, or a worker request.
     # Claude sees the original request and can interpret intent across languages.
     prompt = event.get("prompt")
-    if not isinstance(prompt, str) or not prompt.strip() or prompt.lstrip().startswith("/"):
+    if not isinstance(prompt, str) or not prompt.strip() or prompt.lstrip().startswith(("/", NOTIFICATION)):
         return None
     if not eligible(event) or SKIP.search(prompt):
         return None
     return {"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
         "additionalContext": (
-            "For project changes of any size invoke dictator:run. Delegate each distinct step to Codex "
-            "with worker auto, mode edit and narrow scope for requested changes. Codex implements the main task. A review cannot substitute for implementation. Call result once with all IDs and omit wait. It returns on completion. Never queue polls. Then verify. "
-            "A scoped edit includes independent review. For review or diagnosis use review mode. "
+            "Make small project changes yourself, up to about 5 edits and 60 changed lines per prompt. "
+            "For larger ones invoke dictator:run and delegate to Codex with worker auto, mode edit and narrow scope. "
+            "Do not sit and wait. Start the wait command that delegate returns with Bash and run_in_background, "
+            "continue with useful work, then end your turn. Call result once when notified. Never poll. "
+            "After Codex changes the project, get one independent review of the finished result, not one per edit. "
             "Honor solo requests, provider choices, privacy limits and prior approval gates. "
-            "Send new failures or remaining fixes to Codex as focused follow-ups. Handle quick questions and status locally. "
+            "Handle quick questions, status and short investigations locally. "
             "Do not launch duplicate jobs on a continuation.")}}
 
 
@@ -188,10 +226,12 @@ def main(args):
         print(json.dumps(dashboard(Path.cwd(), all_projects=True), indent=2))
     elif args == ["doctor"]:
         print(json.dumps(asyncio.run(doctor(Path.cwd())), indent=2))
+    elif len(args) > 1 and args[0] == "wait":
+        wait(args[1:])
     elif len(args) == 2 and args[0] == "serve":
         asyncio.run(serve(args[1]))
     else:
-        raise SystemExit("Usage: team.py usage | doctor | context | route | serve PROJECT")
+        raise SystemExit("Usage: team.py usage | doctor | context | route | wait ID... | serve PROJECT")
 
 
 if __name__ == "__main__":

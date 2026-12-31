@@ -43,23 +43,16 @@ else:
     print(json.dumps({"event": "step_update", "step_update": "omit internal text"}))
 task = text.split("Assignment from Claude:\n", 1)[1]
 assert task not in args
-if "Independently verify the implementation in" in text:
-    assert "Review only." in text
-    assert Path("fix.txt").read_text() == "codex"
-    assert "codex private report" not in text
-    if task in ("write-quota", "write-denied") and name == "agy":
-        error = ("Individual quota reached. Please upgrade your subscription to increase your limits. "
-                 "Resets in 14h38m0s." if task == "write-quota" else "Permission denied")
-        print(json.dumps({"event":"result","result":{"status":"ERROR","error":error}}))
-        sys.exit(1)
-    if task == "write-empty-review" and name == "agy":
-        print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":""}}))
-        sys.exit(0)
-    task = "wait" if task == "write-slow-review" else "checked after edit"
-elif task in ("write-quota", "write-denied", "write", "write-slow-review", "write-empty-review"):
+if task == "write":
     assert '["fix.txt"]' in text
     Path("fix.txt").write_text(name)
     task = "private report"
+if task == "quota" and name == "agy":
+    print(json.dumps({"event": "result", "result": {"status": "ERROR", "error":
+          "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 14h38m0s."}}))
+    sys.exit(1)
+if task == "slow":
+    time.sleep(1)
 if task == "roles":
     assert ("Focus on correctness" if name == "codex" else "Focus on user-visible") in text
 if task == "wait":

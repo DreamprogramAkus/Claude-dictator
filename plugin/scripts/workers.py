@@ -8,7 +8,7 @@ import signal
 import time
 from uuid import uuid4
 
-from usage import record, quota_delay, review_paused
+from usage import record, review_paused
 
 HOME = Path.home()
 PROGRAM = {"codex": "codex", "antigravity": "agy", "claude": "claude"}
@@ -100,6 +100,8 @@ def request(provider, mode, task, scope, focus=""):
         brief += "Review only. Do not change files or run commands with side effects.\n"
     else:
         brief += "Edit only these relative files or directories: " + json.dumps(scope) + ".\n"
+        brief += ("Run only the checks that cover your change, not full suites or builds unless the "
+                  "assignment asks for them. Report as soon as those checks pass.\n")
     if provider == "antigravity" and mode == "review":
         brief += ("Use native file search and file reading tools only. Do not invoke Bash, "
                   "terminal commands or request approvals. If blocked, return a text report "
@@ -226,62 +228,15 @@ class Job:
         self.proc = None
         self.handle = None
         self.stop_requested = False
-        self.reviewer = None
 
     def view(self, full=True):
         elapsed = (self.ended or time.monotonic()) - self.started
         return {"id": self.id, "worker": self.provider, "mode": self.mode,
                 **({"scope": self.scope} if self.scope else {}),
-                **({"phase": "review", "reviewer": self.reviewer.provider}
-                   if self.reviewer is not None else {}),
                 "status": self.status, "seconds": round(elapsed, 1),
                 **(self.details if full else {})}
 
-    async def implement_and_review(self, root, args, data, task):
-        # Keep the exclusive writer slot until the reviewer has seen the stable tree.
-        await self.run(root, args, data)
-        if self.status != "completed" or self.stop_requested:
-            return
-        self.proc = None
-        self.status, self.ended = "running", None
-        paused = review_paused()
-        if paused:
-            self.details["review_fallback"] = "Antigravity quota cooldown"
-        self.reviewer = Job("codex" if paused else "antigravity", "review", None, self.timeout)
-        focus = ("Independently verify the implementation in " + json.dumps(self.scope) +
-                 ". Inspect the actual changes, including new files. Identify regressions, "
-                 "missing checks and unmet requirements. The assignment below describes the "
-                 "writer's goal. Do not implement it or change anything.\n")
-        try:
-            argv, payload = request(self.reviewer.provider, "review", task, None, focus)
-            async def collect():
-                self.reviewer.handle = asyncio.create_task(self.reviewer.run(root, argv, payload))
-                await self.reviewer.handle
-                result = self.reviewer.view()
-                del result["id"]
-                return result
-
-            review = await collect()
-            error = review.get("error", "").strip()
-            if (not paused and not self.stop_requested and review["status"] == "failed"
-                    and (error == "Empty response." or quota_delay(error))):
-                self.details["review_fallback"] = "Antigravity quota reached" if quota_delay(error) else "Empty review"
-                self.details["initial_review"] = review
-                self.reviewer = Job("codex", "review", None, self.timeout)
-                argv, payload = request("codex", "review", task, None, focus)
-                review = await collect()
-        except (ValueError, OSError) as exc:
-            review = {"worker": self.reviewer.provider, "status": "unavailable", "error": str(exc)}
-            self.reviewer.status = "unavailable"
-            record(self.reviewer, root)
-        self.details["review"] = review
-        self.status = "completed" if review["status"] == "completed" else "partial"
-        if self.stop_requested:
-            self.status = "cancelled"
-        self.ended = time.monotonic()
-
     async def run(self, root, args, data):
-        record(self, root)
         try:
             if self.stop_requested:
                 raise asyncio.CancelledError
@@ -315,9 +270,7 @@ class Job:
         # Do not interrupt subprocess creation before we have its process group.
         if not self.stop_requested:
             self.stop_requested = True
-            if self.reviewer is not None and self.reviewer.handle is not None:
-                await self.reviewer.stop()
-            elif self.proc is not None and self.status == "running":
+            if self.proc is not None and self.status == "running":
                 self.handle.cancel()
         await asyncio.shield(self.handle)
 
@@ -353,11 +306,10 @@ class Team:
                     raise ValueError("Use relative project paths, excluding secrets and tool configuration.")
         elif scope is not None:
             raise ValueError("Put review targets in task. Scope is for edits.")
-        automatic_edit = worker == "auto" and mode == "edit"
-        if worker == "auto":
-            providers = ("codex",) if automatic_edit else PROVIDERS
+        if worker in PROVIDERS:
+            providers = (worker,)
         else:
-            providers = PROVIDERS if worker == "both" else (worker,)
+            providers = ("codex",) if mode == "edit" else PROVIDERS
         paused = worker == "auto" and mode == "review" and review_paused()
         if paused:
             providers = ("codex",)
@@ -387,14 +339,11 @@ class Team:
                 started.append({"worker": name, "mode": mode, "status": "unavailable", "error": str(exc)})
                 continue
             self.jobs[job.id] = job
-            if automatic_edit:
-                job.handle = asyncio.create_task(job.implement_and_review(self.root, args, data, task))
-            else:
-                job.handle = asyncio.create_task(job.run(self.root, args, data))
+            # Save the receipt first so a background wait can find the job at once.
+            record(job, self.root)
+            job.handle = asyncio.create_task(job.run(self.root, args, data))
             started.append(job.view())
-            if automatic_edit:
-                started[-1]["next"] = "codex review" if review_paused() else "antigravity review"
-            elif paused:
+            if paused:
                 started[-1]["notice"] = "Antigravity quota cooldown. Codex only."
         return {"jobs": started}
 

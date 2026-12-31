@@ -7,10 +7,28 @@ from pathlib import Path
 import time
 
 
+def config_folder():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+
+def project_folder(*candidates):
+    """First usable folder. The desktop app can name a temporary spare that is already gone."""
+    spares = (config_folder() / "spares").resolve()
+    for path in filter(None, candidates):
+        folder = Path(path).resolve()
+        if folder.is_dir() and spares not in (folder, *folder.parents):
+            return folder
+    return None
+
+
+def one_shot():
+    """Print and SDK sessions stop their workers when the turn ends, so a background wait is unsafe."""
+    return os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk")
+
+
 @contextmanager
 def database():
-    root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    folder = root / "plugins/data/dictator-skills-dir"
+    folder = config_folder() / "plugins/data/dictator-skills-dir"
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = folder / "usage.sqlite"
     fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
@@ -22,6 +40,8 @@ def database():
                 id TEXT PRIMARY KEY, project TEXT, worker TEXT, mode TEXT, started REAL,
                 status TEXT, seconds REAL, input INTEGER, output INTEGER, note TEXT)""")
             db.execute("CREATE TABLE IF NOT EXISTS review_pause (worker TEXT PRIMARY KEY, until REAL)")
+            # Separate from runs because servers from before 2.3 insert rows there by position.
+            db.execute("CREATE TABLE IF NOT EXISTS live (id TEXT PRIMARY KEY, pid INTEGER)")
             yield db
     finally:
         db.close()
@@ -74,8 +94,28 @@ def record(job, root):
                        (job.id, str(root), job.provider, job.mode, job.wall_start, job.status,
                         job.view()["seconds"], tokens.get("input_tokens"), tokens.get("output_tokens"), note))
             db.execute("DELETE FROM runs WHERE started < ?", (time.time()-90*86400,))
+            db.execute("INSERT OR REPLACE INTO live VALUES (?,?)", (job.id, os.getpid()))
+            db.execute("DELETE FROM live WHERE id NOT IN (SELECT id FROM runs)")
     except (OSError, sqlite3.Error):
         data["logging_error"] = "Cannot save the usage receipt."
+
+
+def progress(ids):
+    """Job receipts by id. "live" says whether the server that owns the job is still up."""
+    with database() as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute("SELECT runs.id, worker, mode, status, seconds, pid FROM runs JOIN live USING (id) "
+                          "WHERE runs.id IN (" + ",".join("?" * len(ids)) + ")", list(ids))
+        jobs = {row["id"]: dict(row) for row in rows}
+    for job in jobs.values():
+        try:
+            os.kill(job["pid"], 0)
+            job["live"] = True
+        except ProcessLookupError:
+            job["live"] = False
+        except PermissionError:
+            job["live"] = True
+    return jobs
 
 
 def dashboard(root, days=7, all_projects=False):

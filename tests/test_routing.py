@@ -7,168 +7,321 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin/scripts"))
-from routing import monitor, PREFIX
-from usage import dashboard
-from workers import Team
+from routing import monitor, mutates, PREFIX
+from team import route
+from usage import dashboard, record
+from workers import Job, Team
 
 
 class Gate(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.folder = Path(tmp.name)
-        env = patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": tmp.name})
+        self.folder = Path(tmp.name).resolve()
+        self.project = self.folder / "demo"
+        self.project.mkdir()
+        env = patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.folder / "config"),
+                                      "CLAUDE_PROJECT_DIR": str(self.project), "CLAUDE_CODE_ENTRYPOINT": "cli"})
         env.start()
         self.addCleanup(env.stop)
-        self.run_hook("UserPromptSubmit", prompt="Fix multiplayer state and test all failure paths")
+        self.prompt("Fix multiplayer state and test all failure paths")
 
     def run_hook(self, kind, **kw):
-        return monitor(dict(session_id="session", hook_event_name=kind, **kw))
+        return monitor({"session_id": "session", "hook_event_name": kind, "cwd": str(self.project), **kw})
+
+    def prompt(self, text, **kw):
+        return self.run_hook("UserPromptSubmit", prompt=text, **kw)
 
     def tool(self, name, **kw):
         return self.run_hook("PostToolUse", tool_name=name, **kw)
 
-    def test_repeated_writes_are_held(self):
-        response = self.run_hook("PreToolUse", tool_name="Write")
-        self.assertEqual(response["hookSpecificOutput"]["permissionDecision"], "deny")
-        self.assertEqual(response, self.run_hook("PreToolUse", tool_name="Write"))
-        self.tool("Write")
-        self.assertEqual(self.run_hook("Stop")["decision"], "block")
-        self.assertFalse(self.run_hook("Stop"))
+    def edit(self, lines=1, path="a.py", **kw):
+        """Try a local edit. Returns whether the hook allowed it."""
+        call = dict(kw, tool_name="Edit", tool_input={
+            "file_path": str(self.project / path), "old_string": "x", "new_string": "y\n" * lines})
+        denied = self.run_hook("PreToolUse", **call)
+        if denied:
+            self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
+            return False
+        self.run_hook("PostToolUse", **call)
+        return True
 
-    def test_exemptions_clear_previous_turn(self):
-        for message in ("work solo", "private task", "no delegation", "only use codex", "不要委派", "/dictator:doctor"):
-            self.run_hook("UserPromptSubmit", prompt=message)
-            for _ in range(3):
-                self.tool("Write")
-            self.assertFalse(self.run_hook("Stop"))
-        self.assertFalse(self.run_hook("PreToolUse", tool_name="Edit", permission_mode="plan"))
+    def shell(self, command, **kw):
+        call = dict(tool_name="Bash", tool_input={"command": command, **kw})
+        if self.run_hook("PreToolUse", **call):
+            return False
+        self.run_hook("PostToolUse", **call)
+        return True
 
-    def send(self, name, **fields):
-        self.tool(PREFIX + name, tool_response=[{"type":"text", "text": json.dumps(
-            {"jobs":[dict(id="012345abcdef", **fields)]})}])
+    def send(self, name, id="012345abcdef", **fields):
+        self.tool(PREFIX + name, tool_response=[{"type": "text", "text": json.dumps(
+            {"workspace": str(self.project), "jobs": [dict(id=id, **fields)]})}])
 
-    def blocked(self, command=None):
-        result = self.run_hook("PreToolUse", tool_name="Bash" if command else "Edit",
-                               tool_input={"command": command})
-        return (result or {}).get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+    def job(self, mode="edit", id="012345abcdef", scope=("src",)):
+        """Start a job that this process, standing in for the server, keeps alive."""
+        job = Job("codex", mode, list(scope), 60)
+        job.id = id
+        record(job, self.project)
+        self.send("delegate", id, worker="codex", mode=mode, scope=list(scope), status="running")
+        return job
+
+    def finish(self, job, status="completed", collect=True):
+        job.status = status
+        record(job, self.project)
+        if collect:
+            self.send("result", job.id, worker="codex", mode=job.mode, status=status, report="done")
+
+    def stop(self, **kw):
+        return self.run_hook("Stop", **kw)
+
+    # Small changes stay with Claude
+
+    def test_a_few_small_edits_are_local_and_need_no_review(self):
+        for _ in range(5):
+            self.assertTrue(self.edit(3))
+        self.assertFalse(self.edit(3))
+        self.assertIsNone(self.stop())
+
+    def test_large_edits_go_to_codex(self):
+        self.assertFalse(self.edit(61))
+        self.assertTrue(self.edit(40))
+        self.assertFalse(self.edit(40))
+
+    def test_whole_file_and_multi_edits_are_measured(self):
+        for name, data in (("Write", {"content": "x\n" * 61}),
+                           ("MultiEdit", {"edits": [{"new_string": "x\n" * 31}] * 2}),
+                           ("Edit", {"old_string": "x\n" * 61, "new_string": ""})):
+            data["file_path"] = str(self.project / "a.py")
+            self.assertTrue(self.run_hook("PreToolUse", tool_name=name, tool_input=data), name)
+
+    def test_shell_writes_share_the_budget(self):
+        for _ in range(5):
+            self.assertTrue(self.shell("echo x >> notes"))
+        self.assertFalse(self.shell("echo x >> notes"))
+        self.assertTrue(self.shell("pytest"))
+        self.assertFalse(self.edit())
+
+    def test_each_prompt_gets_a_new_budget(self):
+        for text in ("yes", "a little smaller", "\u518d\u5c0f\u4e00\u70b9"):
+            self.prompt(text)
+            self.assertFalse(self.edit(61))
+            for _ in range(5):
+                self.assertTrue(self.edit())
+
+    def test_files_outside_the_project_are_not_project_changes(self):
+        self.assertTrue(self.edit(500, self.folder / "elsewhere/notes.md"))
+        self.assertIsNone(self.stop())
+
+    def test_missing_project_variable_falls_back_to_working_folder(self):
+        with patch.dict(os.environ, CLAUDE_PROJECT_DIR=str(self.folder / "removed")):
+            self.assertFalse(self.edit(61))
+
+    # Shell matching
 
     def test_shell_writes_and_read_only_commands(self):
-        for cmd in ("cat > x", "echo y >>x", "cd src && sed -i '' s/a/b/ x", "apply_patch <<EOF",
-                    "python3 -c 'p.write_text(x)'", "ls | tee out", "git restore src", "cp a b"):
-            self.assertTrue(self.blocked(cmd), cmd)
-        for cmd in ("git diff", "git status", "ls 2>/dev/null", "pytest 2>&1", "rg example src"):
-            self.assertFalse(self.blocked(cmd), cmd)
+        def writes(command):
+            return mutates("Bash", {"tool_input": {"command": command}})
+        for cmd in ("cat > x", "cat > 'my file'", "echo y >>x", "cd src && sed -i '' s/a/b/ x", "apply_patch <<EOF",
+                    "python3 -c 'p.write_text(x)'", "ls | tee out", "git restore src", "cp a b",
+                    "bash -c 'echo x > y'", "bash <<EOF\nrm x\nEOF", "cat > x <<'EOF'\ntext\nEOF",
+                    "python3 - <<'E'\nopen('f', 'w').write('x')\nE"):
+            self.assertTrue(writes(cmd), cmd)
+        for cmd in ("git diff", "git status", "ls 2>/dev/null", "pytest 2>&1", "rg example src",
+                    "git log --format='%an <%ae> | %s'", "awk '{if($3>m)m=$3} END{print m}' f",
+                    "python3 - <<'E'\nif a > b: print(a)\nE", "rg 'cp a b' src", "pytest > /tmp/log",
+                    'jq "select(.x > 3)" f'):
+            self.assertFalse(writes(cmd), cmd)
 
-    def test_review_does_not_implement(self):
-        self.send("delegate", worker="codex", mode="review", status="running")
-        self.send("result", worker="codex", mode="review", status="completed", report="ok")
-        self.assertTrue(self.blocked())
-        self.assertTrue(self.blocked("echo x > src"))
-        self.assertFalse(self.run_hook("Stop"))
+    # While jobs run
 
-    def test_followup_after_writer_report_stays_with_codex(self):
-        writer = dict(worker="codex", mode="edit")
-        self.send("delegate", status="running", **writer)
-        self.assertTrue(self.blocked())
-        self.send("result", status="completed", **writer)
-        self.assertTrue(self.blocked())
-        self.send("result", status="completed", report="done", review={"report":"ok"}, **writer)
-        self.assertTrue(self.blocked())
-        self.assertIn("distinct", str(self.run_hook("PreToolUse", tool_name="Edit")))
-        self.assertFalse(self.blocked("pytest"))
-        self.tool("Bash", tool_input={"command":"echo x > file"})
-        self.assertIn("review", self.run_hook("Stop")["reason"])
-        self.assertFalse(self.run_hook("Stop", stop_hook_active=True))
+    def test_claude_can_make_small_edits_outside_the_codex_scope(self):
+        self.job(scope=["src"])
+        self.assertTrue(self.edit(path="docs/readme.md"))
+        self.assertFalse(self.edit(path="src/a.py"))
+        self.assertFalse(self.edit(61, path="docs/readme.md"))
+        self.assertFalse(self.shell("echo x > docs/readme.md"))
 
-    def test_failure_fallback_only_for_writer(self):
-        self.send("delegate", worker="codex", mode="review", status="unavailable")
-        self.assertTrue(self.blocked())
-        self.send("delegate", worker="codex", mode="edit", status="unavailable")
-        self.assertFalse(self.blocked())
+    def test_codex_scope_holds_when_the_shell_moved_to_a_subfolder(self):
+        self.job(scope=["src"])
+        for name in ("docs", "src"):
+            (self.project / name).mkdir()
+        with patch.dict(os.environ, CLAUDE_PROJECT_DIR=str(self.folder / "removed")):
+            for name in ("docs", "src"):
+                self.assertFalse(self.edit(path="src/a.py", cwd=str(self.project / name)), name)
 
-    def test_cancel_does_not_authorize_local_edit(self):
-        self.send("delegate", worker="codex", mode="edit", status="running")
-        self.tool(PREFIX+"cancel", tool_input={"id":"012345abcdef"})
-        self.assertTrue(self.blocked())
+    def test_separate_waits_add_up(self):
+        for id in ("a" * 12, "b" * 12):
+            self.job("review", id)
+            self.shell("python3 team.py wait " + id, run_in_background=True)
+        self.assertIsNone(self.stop())
 
-    def test_partial_review_does_not_repeat_implementation(self):
-        writer = dict(worker="codex", mode="edit")
-        self.send("delegate", status="running", **writer)
-        self.send("result", status="partial", report="changed", **writer)
-        self.assertTrue(self.blocked())
-        self.assertIn("failed", self.run_hook("Stop")["reason"])
+    def test_nothing_changes_under_a_running_review(self):
+        self.job("review")
+        self.assertFalse(self.edit())
 
-    def test_stop_followup_keeps_gate(self):
-        self.send("delegate", worker="codex", mode="review", status="running")
-        self.assertEqual(self.run_hook("Stop")["decision"], "block")
-        self.send("result", worker="codex", mode="review", status="completed", report="ok")
-        self.assertTrue(self.blocked())
+    def test_turn_can_end_while_a_background_wait_runs(self):
+        job = self.job()
+        self.assertIn("run_in_background", self.stop()["reason"])
+        self.prompt("ok")
+        self.shell("python3 -I -B '/x y/team.py' wait " + job.id, run_in_background=True)
+        self.assertIsNone(self.stop())
+        self.finish(job, collect=False)
+        self.assertIn("Call result", self.stop()["reason"])
 
-    def test_read_only_investigation(self):
-        for _ in range(3):
+    def test_review_is_requested_when_a_notification_resumes_the_turn(self):
+        job = self.job()
+        self.assertTrue(self.stop())
+        self.shell("python3 team.py wait " + job.id, run_in_background=True)
+        self.assertIsNone(self.stop(stop_hook_active=True))
+        self.finish(job)
+        self.assertIn("mode review", self.stop()["reason"])
+
+    def test_task_notifications_are_not_user_prompts(self):
+        # Captured from Claude Code 2.1.337. The path contains "private", which exempts real prompts.
+        note = ("<task-notification>\n<output-file>/private/tmp/claude-501/tasks/b1.output</output-file>\n"
+                "<status>completed</status>\n</task-notification>")
+        for _ in range(5):
+            self.assertTrue(self.edit())
+        job = self.job()
+        self.shell("python3 team.py wait " + job.id, run_in_background=True)
+        self.assertIsNone(self.stop())
+        self.assertIsNone(self.prompt(note))
+        self.finish(job)
+        self.assertFalse(self.edit())
+        self.assertIn("mode review", self.stop()["reason"])
+        self.prompt("work solo")
+        self.prompt(note)
+        self.assertTrue(self.edit(500))
+        self.assertIsNone(route({"prompt": note.replace("private", "x")}))
+
+    def test_partial_result_from_a_server_before_2_3(self):
+        self.send("delegate", worker="codex", mode="edit", scope=["src"], status="running")
+        self.send("result", worker="codex", mode="edit", status="partial", report="done")
+        self.assertTrue(self.edit(path="src/a.py"))
+        self.assertIn("mode review", self.stop()["reason"])
+
+    def test_bash_event_without_input(self):
+        self.assertIsNone(self.tool("Bash"))
+
+    def test_foreground_wait_does_not_count(self):
+        job = self.job()
+        self.shell("python3 team.py wait " + job.id)
+        self.assertEqual(self.stop()["decision"], "block")
+
+    def test_one_shot_sessions_must_collect_before_ending(self):
+        job = self.job()
+        self.shell("python3 team.py wait " + job.id, run_in_background=True)
+        with patch.dict(os.environ, CLAUDE_CODE_ENTRYPOINT="sdk-cli"):
+            reason = self.stop()["reason"]
+        self.assertIn("Call result", reason)
+        self.assertNotIn("run_in_background", reason)
+
+    def test_running_job_survives_new_prompts(self):
+        job = self.job()
+        self.prompt("how is it going?")
+        self.assertFalse(self.edit(path="src/a.py"))
+        self.prompt("/dictator:usage")
+        self.assertIsNone(self.stop())
+        self.prompt("continue")
+        self.assertFalse(self.edit(path="src/a.py"))
+        self.finish(job)
+        self.assertTrue(self.edit(path="src/a.py"))
+        self.assertIn("review", self.stop()["reason"])
+
+    def test_result_collected_during_a_solo_prompt_clears_the_job(self):
+        job = self.job()
+        self.prompt("work solo")
+        self.assertTrue(self.edit(500, path="docs/a.md"))
+        self.finish(job)
+        self.prompt("continue")
+        self.assertTrue(self.edit(path="src/a.py"))
+
+    def test_job_of_a_closed_server_is_forgotten(self):
+        self.job()
+        with patch("usage.os.kill", side_effect=ProcessLookupError):
+            self.prompt("continue")
+        self.assertTrue(self.edit(path="src/a.py"))
+
+    # Reviews
+
+    def test_one_review_covers_all_codex_edits(self):
+        for id in ("a" * 12, "b" * 12):
+            self.finish(self.job(id=id))
+        self.assertIn("mode review", self.stop()["reason"])
+        self.finish(self.job("review", "c" * 12))
+        self.assertTrue(self.edit())
+        self.assertIsNone(self.stop())
+
+    def test_codex_edit_after_a_review_needs_a_new_one(self):
+        self.finish(self.job("review", "c" * 12))
+        self.finish(self.job())
+        self.assertEqual(self.stop()["decision"], "block")
+
+    def test_failed_review_is_disclosed_not_retried(self):
+        self.finish(self.job())
+        self.finish(self.job("review", "c" * 12), "failed")
+        self.assertIn("disclose", self.stop()["reason"])
+
+    def test_reading_alone_never_needs_a_review(self):
+        for _ in range(20):
             self.tool("Read")
-        self.assertEqual(self.run_hook("Stop")["decision"], "block")
+        self.assertIsNone(self.stop())
 
-    def test_short_followups(self):
-        for prompt in ("yes", "a little smaller", "再小一点"):
-            self.run_hook("UserPromptSubmit", prompt=prompt)
-            self.assertTrue(self.blocked())
-            self.assertTrue(self.blocked("echo y > src"))
+    def test_stop_asks_only_once(self):
+        self.finish(self.job())
+        self.assertTrue(self.stop())
+        self.assertIsNone(self.stop())
+        self.finish(self.job())
+        self.assertIsNone(self.stop(stop_hook_active=True))
 
-    def test_early_investigation_reminder_once(self):
-        self.run_hook("UserPromptSubmit", prompt="why is it slow?")
-        for i in range(5):
-            self.assertEqual("worker codex" in str(self.tool("Read")), i == 2)
+    # Failures and exemptions
 
-    def test_no_nudge_while_pending(self):
-        self.send("delegate", worker="codex", mode="edit", status="running")
-        for _ in range(4):
+    def test_writer_failure_allows_recovery_with_a_review(self):
+        self.finish(self.job("review", "c" * 12), "failed")
+        self.assertFalse(self.edit(61))
+        self.finish(self.job(), "failed")
+        self.assertTrue(self.edit(61))
+        self.assertEqual(self.stop()["decision"], "block")
+
+    def test_unavailable_writer_allows_recovery(self):
+        self.finish(self.job())
+        self.assertFalse(self.edit(61))
+        self.send("delegate", worker="codex", mode="edit", status="unavailable")
+        self.assertTrue(self.edit(61))
+
+    def test_cancel_does_not_authorize_a_large_edit(self):
+        job = self.job()
+        self.tool(PREFIX + "cancel", tool_input={"id": job.id})
+        self.assertFalse(self.edit(61))
+
+    def test_status_list_is_not_a_collected_report(self):
+        job = self.job()
+        self.send("result", job.id, worker="codex", mode="edit", status="completed")
+        self.assertFalse(self.edit(path="src/a.py"))
+
+    def test_exemptions(self):
+        for text in ("work solo", "private task", "no delegation", "no codex", "only use codex", "\u4e0d\u8981\u59d4\u6d3e",
+                     "/dictator:doctor"):
+            self.prompt(text)
+            self.assertTrue(self.edit(500), text)
+            self.assertIsNone(self.stop())
+        self.prompt("fix")
+        self.assertIsNone(self.run_hook("PreToolUse", tool_name="Edit", permission_mode="plan",
+                                        tool_input={"new_string": "x\n" * 500}))
+
+    def test_home_folder_is_not_gated(self):
+        monitor(dict(session_id="session", hook_event_name="UserPromptSubmit", prompt="fix", cwd=str(Path.home())))
+        self.assertTrue(self.edit(500))
+
+    def test_long_investigation_reminder_once(self):
+        self.prompt("why is it slow?")
+        for i in range(20):
+            self.assertEqual("worker codex" in str(self.tool("Read")), i == 11)
+
+    def test_no_reminder_while_a_job_runs(self):
+        self.job()
+        for _ in range(20):
             self.assertFalse(self.tool("Read"))
-
-    def test_followup_failure_allows_recovery(self):
-        writer = dict(worker="codex", mode="edit")
-        self.send("delegate", status="running", **writer)
-        self.send("result", status="completed", report="done", **writer)
-        self.assertTrue(self.blocked())
-        self.send("delegate", status="running", **writer)
-        self.send("result", status="failed", **writer)
-        self.assertFalse(self.blocked())
-
-    def test_missing_writer_on_second_assignment(self):
-        writer = dict(worker="codex", mode="edit")
-        self.send("delegate", status="running", **writer)
-        self.send("result", status="completed", report="done", **writer)
-        self.send("delegate", status="unavailable", **writer)
-        self.assertFalse(self.blocked())
-
-    def test_exemptions_for_small_changes(self):
-        for prompt in ("work solo", "private", "no codex", "/dictator:doctor"):
-            self.run_hook("UserPromptSubmit", prompt=prompt)
-            self.assertFalse(self.blocked())
-        self.run_hook("UserPromptSubmit", prompt="fix", cwd=str(Path.home()))
-        self.assertFalse(self.blocked())
-
-    def test_pending_jobs(self):
-        self.send("delegate", status="running")
-        self.send("result", status="running")
-        self.assertIn("012345abcdef", self.run_hook("Stop")["reason"])
-
-    def test_fresh_review(self):
-        self.tool("Edit")
-        self.send("delegate", status="running")
-        self.send("result", status="completed", mode="edit", review={"report":"checked"}, report="done")
-        self.assertIsNone(self.run_hook("Stop"))
-
-    def test_review_becomes_stale_after_writes(self):
-        self.send("delegate", status="running")
-        self.send("result", status="completed", mode="review", report="checked")
-        self.tool("Edit")
-        self.assertEqual(self.run_hook("Stop")["decision"],"block")
-
-    def test_no_stop_loop(self):
-        self.tool("Write")
-        self.assertIsNone(self.run_hook("Stop", stop_hook_active=True))
 
     def test_home_dashboard_without_delegation(self):
         team = Team(Path.home())
