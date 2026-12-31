@@ -2,7 +2,7 @@
 
 Claude Code leads the task, makes routine decisions, assigns work to your existing Codex and Google Antigravity CLIs, then checks the result. Use ordinary language. The plugin works with your project instructions and existing skills, including Workbench if present.
 
-## Upgrading from 1.x to 2.0
+## Upgrading to 2.1
 
 Run `./dictator --upgrade` from this checkout and start a new Claude session. The upgrade preserves a manually copied plugin in a backup under your personal plugin data folder and links this checkout. Keep the checkout in place. If the plugin is already linked, updating the checkout and reopening Claude is enough.
 
@@ -12,15 +12,15 @@ Run `./dictator --upgrade` from this checkout and start a new Claude session. Th
 | --- | --- |
 | “Fix the save corruption bug and add a regression test.” | Claude scopes the change. Codex implements it. After Codex responds successfully, the server sends Antigravity to review the resulting files. Claude checks both reports and tests the change. |
 | “Find out why gameplay stutters when loading a level.” | Codex investigates code paths while Antigravity looks for user-visible edge cases and gaps in testing. Claude reconciles their findings. |
-| “Work solo on this” or “Use only Codex” | Claude follows your provider choice. Small tasks and ordinary questions stay with Claude. |
+| “Work solo on this” or “Use only Codex” | Claude follows your provider choice. Quick questions and status updates stay with Claude. |
 
-On each normal prompt the plugin gives Claude a routing instruction. Claude decides whether the task is substantial and safe to share, then prepares a focused assignment. The hook never sends the raw prompt to a worker. Once Claude calls the team tool, the server schedules the handoff automatically. If Antigravity returns an empty automatic review, a fresh read-only Codex process gets one attempt. Both receipts remain visible. Other failures return partial results to Claude for local verification. An edit is never automatically repeated.
+On each normal prompt the plugin gives Claude a routing instruction. Claude checks whether the task is safe to share, then prepares a focused assignment. The hook never sends the raw prompt to a worker. Once Claude calls the team tool, the server schedules the handoff automatically. If Antigravity returns an empty automatic review, a fresh read-only Codex process gets one attempt. Both receipts remain visible. Other failures return partial results to Claude for local verification. An edit is never automatically repeated.
 
 ### How the checks work
 
-For recognized coding requests, Dictator 2.0 holds local edits until Claude collects the matching Codex edit report. A review, a running job, a status list or a retry cannot satisfy that check. Claude assigns the implementation and tests with `worker: auto`, `mode: edit` and a narrow scope. If the writer fails, times out or is unavailable, Claude can inspect partial changes and recover locally within existing permissions. A cancelled job does not unlock local writes.
+Dictator 2.1 routes project edits to Codex even on brief prompts like “yes” or “a little smaller”. A completed edit keeps Codex responsible for later fixes. Claude verifies the diff and sends a new scoped assignment only for outstanding work. After three investigation calls without a worker, Claude gets one reminder to send unresolved debugging questions to Codex. This may use more provider quota. Claude assigns the implementation and tests with `worker: auto`, `mode: edit` and a narrow scope. If the writer fails, times out or is unavailable, Claude can inspect partial changes and recover locally within existing permissions. A cancelled job does not unlock local writes.
 
-The check covers Edit, Write, MultiEdit, NotebookEdit and common Bash writes such as redirection, patches, in-place edits and file operations. Shell matching is heuristic. Custom scripts may evade detection and quoted examples may trigger it. It is not a sandbox. A stop hook checks for uncollected jobs or an unreviewed change. It applies after two local edits or a recognized task with at least one edit or three investigation calls. It can request one more turn. It never retries indefinitely or grants tool permissions.
+The check covers Edit, Write, MultiEdit, NotebookEdit and common Bash writes such as redirection, patches, in-place edits and file operations. Shell matching is heuristic. Custom scripts may evade detection and quoted examples may trigger it. It is not a sandbox. A stop hook checks for uncollected jobs or an unreviewed change. It applies after a Codex edit, two local edits or a recognized task with at least one edit or three investigation calls. It can request one more turn. It never retries indefinitely or grants tool permissions.
 
 Claude still chooses safe assignments. The hooks do not guarantee a model call or a successful review. Plan mode, solo and private requests, nested agents and unrelated slash commands skip the automatic checks. Use `DICTATOR_SOLO=1` to disable routing hooks for a session. Launch Claude from a project folder. From your home folder only diagnostics and history are available.
 

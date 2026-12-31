@@ -67,14 +67,16 @@ class Gate(unittest.TestCase):
         self.assertTrue(self.blocked("echo x > src"))
         self.assertFalse(self.run_hook("Stop"))
 
-    def test_collect_writer_report_before_edit(self):
+    def test_followup_after_writer_report_stays_with_codex(self):
         writer = dict(worker="codex", mode="edit")
         self.send("delegate", status="running", **writer)
         self.assertTrue(self.blocked())
         self.send("result", status="completed", **writer)
         self.assertTrue(self.blocked())
         self.send("result", status="completed", report="done", review={"report":"ok"}, **writer)
-        self.assertFalse(self.blocked())
+        self.assertTrue(self.blocked())
+        self.assertIn("distinct", str(self.run_hook("PreToolUse", tool_name="Edit")))
+        self.assertFalse(self.blocked("pytest"))
         self.tool("Bash", tool_input={"command":"echo x > file"})
         self.assertIn("review", self.run_hook("Stop")["reason"])
         self.assertFalse(self.run_hook("Stop", stop_hook_active=True))
@@ -94,7 +96,8 @@ class Gate(unittest.TestCase):
         writer = dict(worker="codex", mode="edit")
         self.send("delegate", status="running", **writer)
         self.send("result", status="partial", report="changed", **writer)
-        self.assertFalse(self.blocked())
+        self.assertTrue(self.blocked())
+        self.assertIn("failed", self.run_hook("Stop")["reason"])
 
     def test_stop_followup_keeps_gate(self):
         self.send("delegate", worker="codex", mode="review", status="running")
@@ -106,6 +109,45 @@ class Gate(unittest.TestCase):
         for _ in range(3):
             self.tool("Read")
         self.assertEqual(self.run_hook("Stop")["decision"], "block")
+
+    def test_short_followups(self):
+        for prompt in ("yes", "a little smaller", "再小一点"):
+            self.run_hook("UserPromptSubmit", prompt=prompt)
+            self.assertTrue(self.blocked())
+            self.assertTrue(self.blocked("echo y > src"))
+
+    def test_early_investigation_reminder_once(self):
+        self.run_hook("UserPromptSubmit", prompt="why is it slow?")
+        for i in range(5):
+            self.assertEqual("worker codex" in str(self.tool("Read")), i == 2)
+
+    def test_no_nudge_while_pending(self):
+        self.send("delegate", worker="codex", mode="edit", status="running")
+        for _ in range(4):
+            self.assertFalse(self.tool("Read"))
+
+    def test_followup_failure_allows_recovery(self):
+        writer = dict(worker="codex", mode="edit")
+        self.send("delegate", status="running", **writer)
+        self.send("result", status="completed", report="done", **writer)
+        self.assertTrue(self.blocked())
+        self.send("delegate", status="running", **writer)
+        self.send("result", status="failed", **writer)
+        self.assertFalse(self.blocked())
+
+    def test_missing_writer_on_second_assignment(self):
+        writer = dict(worker="codex", mode="edit")
+        self.send("delegate", status="running", **writer)
+        self.send("result", status="completed", report="done", **writer)
+        self.send("delegate", status="unavailable", **writer)
+        self.assertFalse(self.blocked())
+
+    def test_exemptions_for_small_changes(self):
+        for prompt in ("work solo", "private", "no codex", "/dictator:doctor"):
+            self.run_hook("UserPromptSubmit", prompt=prompt)
+            self.assertFalse(self.blocked())
+        self.run_hook("UserPromptSubmit", prompt="fix", cwd=str(Path.home()))
+        self.assertFalse(self.blocked())
 
     def test_pending_jobs(self):
         self.send("delegate", status="running")

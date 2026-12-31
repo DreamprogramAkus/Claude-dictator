@@ -166,11 +166,11 @@ def route(event):
     return {"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
         "additionalContext": (
-            "For substantive project work, invoke dictator:run and delegate BEFORE local implementation "
+            "For project changes of any size invoke dictator:run. Delegate each distinct step to Codex "
             "with worker auto, mode edit and narrow scope for requested changes. Codex implements the main task. A review cannot substitute for implementation. Collect result by ID, then verify. "
             "A scoped edit includes independent review. For review or diagnosis use review mode. "
             "Honor solo requests, provider choices, privacy limits and prior approval gates. "
-            "Handle small tasks, non-project questions and status updates directly. "
+            "Send new failures or remaining fixes to Codex as focused follow-ups. Handle quick questions and status locally. "
             "Do not launch duplicate jobs on a continuation.")}}
 
 

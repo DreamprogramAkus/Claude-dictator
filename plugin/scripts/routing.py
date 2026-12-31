@@ -39,7 +39,8 @@ def mutates(name, event):
 
 
 def eligible(event):
-    return (not event.get("agent_id") and event.get("permission_mode") != "plan"
+    return (event.get("cwd") not in ("/", os.path.expanduser("~"))
+            and not event.get("agent_id") and event.get("permission_mode") != "plan"
             and os.getenv("DICTATOR_SOLO") != "1")
 
 
@@ -93,7 +94,7 @@ def gate(event):
                     return {"decision": "block", "reason":
                             "Dictator jobs are still outstanding. Collect result with wait 30 for IDs " +
                             ", ".join(state["pending"]) + ". Check the reports or explain the specific failure. Do not repeat writes."}
-                needs_review = (state["edits"] >= 2 or
+                needs_review = (state.get("implemented") or state["edits"] >= 2 or
                                 state["substantial"] and (state["edits"] or state["reads"] >= 3))
                 if needs_review and not state["reviewed"]:
                     if state["failed"]:
@@ -115,7 +116,12 @@ def gate(event):
                 if state["pending"]:
                     reason = ("Wait for active Dictator jobs. Collect result with wait 30 for " +
                               ", ".join(state["pending"]) + " before changing the workspace.")
-                elif state["substantial"] and not (state.get("implemented") or state.get("fallback")):
+                elif state.get("implemented"):
+                    reason = ("Codex already handled the previous assignment. Verify its diff. "
+                              "For a distinct remaining change or failing test, send only the new "
+                              "work to mcp__plugin_dictator_team__delegate with worker auto, mode edit "
+                              "and a narrow scope. Never replay an applied change. If nothing remains, finish.")
+                elif not state.get("fallback"):
                     reason = ("Assign the implementation before editing. Use dictator:run and "
                               "mcp__plugin_dictator_team__delegate with worker auto, mode edit, "
                               "a sanitized assignment and narrow project-relative scope. Collect result "
@@ -131,6 +137,15 @@ def gate(event):
                 state["reviewed"] = False
             elif name in READ:
                 state["reads"] += 1
+                if (state["reads"] == 3 and not state["pending"] and not state["reviewed"]
+                        and not state["failed"] and not state.get("implemented")):
+                    action = {"hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": (
+                            "For remaining project investigation, send a focused read-only question "
+                            "to Codex via dictator:run (worker codex, mode review). If a change is "
+                            "already clear, go directly to worker auto, mode edit with scope. "
+                            "Skip if finished, private, restricted, unrelated or already assigned.")}}
             elif name == PREFIX + "cancel":
                 jid = event.get("tool_input", {}).get("id")
                 if jid in state["pending"]:
@@ -147,7 +162,7 @@ def gate(event):
                     if name == PREFIX + "delegate" and status == "unavailable":
                         state["failed"] = True
                         if writer:
-                            state["fallback"] = True
+                            state.update(implemented=False, fallback=True)
                         continue
                     if not isinstance(jid, str) or not re.fullmatch("[a-f0-9]{12}", jid):
                         continue
@@ -155,7 +170,7 @@ def gate(event):
                         if jid not in state["pending"]:
                             state["pending"].append(jid)
                         if writer:
-                            state.update(writer=jid, reviewed=False, implemented=False, fallback=False)
+                            state.update(writer=jid, reviewed=False, implemented=False, fallback=False, failed=False)
                         continue
                     if jid not in state["pending"] or status not in (
                             "completed", "partial", "failed", "cancelled", "timed_out"):
