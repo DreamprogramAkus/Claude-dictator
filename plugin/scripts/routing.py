@@ -278,7 +278,14 @@ def gate(event):
             state["lines"] += size(event)
         elif name in READ:
             state["reads"] += 1
-            if (state["reads"] == LONG_INVESTIGATION and not state["pending"] and not state["implemented"]
+            output = event.get("tool_response")
+            stdout = output.get("stdout") if name == "Bash" and isinstance(output, dict) else None
+            if isinstance(stdout, str) and len(stdout) > 8000 and not state.get("large_output"):
+                state["large_output"] = True
+                action = {"hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": "Large output. Narrow subsequent reads to relevant lines and failure excerpts."}}
+            elif (state["reads"] == LONG_INVESTIGATION and not state["pending"] and not state["implemented"]
                     and not state.get("delegated") and not state["edits"]):
                 action = {"hookSpecificOutput": {
                     "hookEventName": "PostToolUse",

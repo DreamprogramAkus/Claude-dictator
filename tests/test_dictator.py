@@ -340,6 +340,14 @@ class StdioTests(Stdio, unittest.IsolatedAsyncioTestCase):
         self.setup_fixture()
         await self.serve(self.demo)
 
+    async def test_completion_schema_and_legacy_wait(self):
+        tools = (await self.rpc("tools/list"))["tools"]
+        schema = next(t["inputSchema"] for t in tools if t["name"] == "result")
+        self.assertEqual(set(schema["properties"]), {"ids"})
+        self.assertFalse(schema["additionalProperties"])
+        self.assertIn("error", await self.call("result", True, wait=31))
+        self.assertIn("error", await self.call("doctor", True, wait=0))
+
     async def test_background_wait_ends_with_the_job(self):
         batch = await self.call("delegate", worker="codex", task="slow")
         id = batch["jobs"][0]["id"]

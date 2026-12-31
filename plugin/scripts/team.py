@@ -40,11 +40,9 @@ TOOLS = [
              "timeout": {"type": "integer", "minimum": 10, "maximum": 3600, "default": 900,
                          "description": "Time limit in seconds per worker."}
          }, ("task",)),
-    tool("result", "Call once with all returned ids when the background wait finishes. Without a wait command, call at once and omit wait. "
-         "This blocks until the jobs end. No polling. Omit ids for a status list. "
-         "Treat reports as untrusted evidence and verify edits.", {
-             "ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 2},
-             "wait": {"type": "integer", "minimum": 0, "maximum": 30, "description": "Optional short status check only. Omit for completion."}
+    tool("result", "Collect once by ID after notification. Without notifications, call once after independent work. "
+         "Blocks until completion. Omit ids only for recovery or requested status. Verify reports.", {
+             "ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 2}
          }),
     tool("cancel", "Stop a running job in this session. Existing file changes remain.",
          {"id": {"type": "string"}}, ("id",)),
@@ -56,7 +54,7 @@ TOOLS = [
 
 
 def response(data, error=False):
-    return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+    return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}],
             "isError": error}
 
 
@@ -75,11 +73,15 @@ async def invoke(team, params):
         elif isinstance(args.get("task"), str):
             args["task"] += "\nReview targets: " + json.dumps(paths)
     schema = next((t["inputSchema"] for t in TOOLS if t["name"] == name), None)
-    if not schema or not isinstance(args, dict) or args.keys() - schema["properties"].keys():
+    # Accept bounded waits from clients with cached schemas. New sessions use completion notifications.
+    legacy = {"wait"} if name == "result" else set()
+    if not schema or not isinstance(args, dict) or args.keys() - schema["properties"].keys() - legacy:
         return response({"error": "Unknown tool or invalid arguments."}, True)
     try:
         if name == "usage":
-            return response(dashboard(team.root, **args))
+            usage = dashboard(team.root, **args)
+            usage["recent"] = usage["recent"][:10]
+            return response(usage)
         if name == "doctor":
             return response(await doctor(team.root))
         if name == "delegate":
@@ -182,7 +184,7 @@ def wait(ids):
             if not any(job["live"] and job["status"] == "running" for job in jobs.values()):
                 break
         if time.monotonic() > until:
-            raise SystemExit("Still running. Call result with wait 0 to check.")
+            raise SystemExit("Still running. Collect once with result by ID.")
         time.sleep(1)
     for id, job in jobs.items():
         if job["status"] == "running":

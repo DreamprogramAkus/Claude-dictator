@@ -349,6 +349,21 @@ class Gate(unittest.TestCase):
         hint = route({"prompt": "implement the importer"})["hookSpecificOutput"]["additionalContext"]
         self.assertLessEqual(len(hint), 220)
 
+    def test_large_shell_hint_once_without_echo_or_replacement(self):
+        output = {"stdout": "sensitive text" * 800}
+        def shell():
+            return self.tool("Bash", tool_response=output)
+        hint = shell()["hookSpecificOutput"]
+        self.assertIn("Large output", hint["additionalContext"])
+        self.assertNotIn("sensitive", str(hint))
+        self.assertNotIn("updatedToolOutput", hint)
+        self.assertIsNone(shell())
+        self.prompt("private task")
+        self.assertIsNone(shell())
+        self.prompt("resume work")
+        self.assertIsNone(self.tool("Bash", tool_response={"stdout": "a" * 8000}))
+        self.assertTrue(shell())
+
     def test_long_investigation_reminder_once(self):
         self.prompt("why is it slow?")
         for i in range(20):

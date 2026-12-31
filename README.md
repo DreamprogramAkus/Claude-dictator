@@ -2,7 +2,7 @@
 
 Claude Code leads the task, makes routine decisions, assigns work to your existing Codex and Google Antigravity CLIs, then checks the result. Use ordinary language. The plugin works with your project instructions and existing skills, including Workbench if present.
 
-## Upgrading to 2.5
+## Upgrading to 2.5.1
 
 Run `./dictator --upgrade` from this checkout and start a new Claude session. The upgrade preserves a manually copied plugin in a backup under your personal plugin data folder and links this checkout. Keep the checkout in place. If the plugin is already linked, updating the checkout and reopening Claude is enough. Sessions that are already open keep their old team server until you restart them, so let running jobs finish first.
 
@@ -23,7 +23,7 @@ Keep your selected main model for design, difficult debugging and integration. F
 
 ### Waiting, reviews and quota
 
-`delegate` returns at once with job IDs and a `wait` command. Claude runs that command in the background, continues with other work or ends its turn, and Claude Code notifies it when the jobs end. It then calls `result` once for the reports. The command only reads local job receipts. It exits when the jobs end or their session closes. Claude Code may ask you to approve it the first time, depending on your permission mode. One-shot (`-p`) and SDK sessions stop their workers when the turn ends, so they get no `wait` command and use a blocking `result` call instead. Explicit `wait` values from 0 to 30 on `result` still request a bounded status check. Omitting IDs lists jobs immediately.
+`delegate` returns at once with job IDs and a `wait` command. Claude runs that command in the background, continues with other work or ends its turn, and Claude Code notifies it when the jobs end. It then calls `result` once for the reports. The command only reads local job receipts. It exits when the jobs end or their session closes. Claude Code may ask you to approve it the first time, depending on your permission mode. One-shot (`-p`) and SDK sessions stop their workers when the turn ends, so they get no `wait` command and use a blocking `result` call instead. New sessions omit the polling timeout from the tool schema. Clients using an older schema can still request a bounded wait of 0 to 30 seconds. Omitting IDs lists jobs immediately.
 
 Codex reports as soon as its edit is done. Claude requests one independent review after all Codex changes of a request, with Codex and Antigravity in parallel.
 
@@ -32,6 +32,8 @@ On an individual quota error the server stores an Antigravity reset timestamp lo
 ### How the checks work
 
 Version 2.4 optimizes elapsed time. Claude keeps the critical path and immediately starts separate Codex jobs for independent work. For example, Claude can implement a UI while Codex works on the API and another Codex process handles an independent importer. Agree on contracts first. Combine related edits and serialize dependencies. Parallel workers consume quota concurrently.
+
+After a shell result over 8,000 characters, a one-time reminder per tracked turn suggests smaller excerpts. The original output stays intact. The usage tool returns ten recent jobs and full totals. The terminal dashboard retains twenty.
 
 Before delegation Claude can make five edits totaling up to 60 lines per prompt. While Codex writes, Claude can make larger edits with file tools outside all reserved paths. Shell writes wait for collection. After successful implementation Claude can finish integration locally. After three investigation calls a reminder suggests parallel research only if no edits or delegation have started. If the writer fails, times out or is unavailable, Claude can inspect partial changes and recover locally within existing permissions. A cancelled job does not unlock large local writes. Running jobs stay tracked when you send new messages.
 
