@@ -2,7 +2,7 @@
 
 Claude Code leads the task, makes routine decisions, assigns work to your existing Codex and Google Antigravity CLIs, then checks the result. Use ordinary language. The plugin works with your project instructions and existing skills, including Workbench if present.
 
-## Upgrading to 2.1
+## Upgrading to 2.2
 
 Run `./dictator --upgrade` from this checkout and start a new Claude session. The upgrade preserves a manually copied plugin in a backup under your personal plugin data folder and links this checkout. Keep the checkout in place. If the plugin is already linked, updating the checkout and reopening Claude is enough.
 
@@ -14,7 +14,13 @@ Run `./dictator --upgrade` from this checkout and start a new Claude session. Th
 | “Find out why gameplay stutters when loading a level.” | Codex investigates code paths while Antigravity looks for user-visible edge cases and gaps in testing. Claude reconciles their findings. |
 | “Work solo on this” or “Use only Codex” | Claude follows your provider choice. Quick questions and status updates stay with Claude. |
 
-On each normal prompt the plugin gives Claude a routing instruction. Claude checks whether the task is safe to share, then prepares a focused assignment. The hook never sends the raw prompt to a worker. Once Claude calls the team tool, the server schedules the handoff automatically. If Antigravity returns an empty automatic review, a fresh read-only Codex process gets one attempt. Both receipts remain visible. Other failures return partial results to Claude for local verification. An edit is never automatically repeated.
+On each normal prompt the plugin gives Claude a routing instruction. Claude checks whether the task is safe to share, then prepares a focused assignment. The hook never sends the raw prompt to a worker. Once Claude calls the team tool, the server schedules the handoff automatically. If Antigravity returns an empty automatic review or reports exhausted individual quota, a fresh read-only Codex process gets one attempt. Both receipts remain visible. Other failures return partial results to Claude for local verification. An edit is never automatically repeated.
+
+### Completion and quota handling in 2.2
+
+After dispatch Claude calls `result` once with the job IDs and no `wait`. The server waits on worker completion and returns the final reports together, including post-edit review. This uses an open tool call within the active session. If a client timeout interrupts it, collect the same IDs again. Explicit `wait` values from 0 to 30 still request a bounded status check. Omitting IDs lists jobs immediately.
+
+On an individual quota error the server stores an Antigravity reset timestamp locally (15 minutes if unspecified, capped at one day). During that window automatic edits get a fresh read-only Codex review, and automatic investigations use Codex alone. Explicit provider choices remain unchanged. A successful Antigravity job clears the pause early. Other errors and denials never trigger a quota retry.
 
 ### How the checks work
 
@@ -73,7 +79,7 @@ For an unattended run, use `~/.local/bin/dictator -p "Review the current diff wi
 
 The plugin exposes five local MCP tools called `delegate`, `result`, `cancel`, `usage` and `doctor`. Claude starts jobs in the project directory, can work independently while they run, and retrieves reports by ID. Each server allows two simultaneous reviews or one exclusive edit job. This lock covers workers in that session only. The default timeout is 15 minutes per worker, adjustable from 10 seconds to one hour. The latest 24 jobs stay in server memory. Closing the session stops active local worker processes. Partial edits remain on disk for inspection.
 
-The default `worker` is `auto`. A review returns two job IDs. An edit requires a relative `scope` array and returns one ID covering both phases. Its final result has a `report` from Codex and a nested `review` from Antigravity when available. Specify `codex` or `antigravity` to skip the second worker, or `both` for two reviews with the same brief.
+The default `worker` is `auto`. An automatic review normally returns two job IDs. An edit requires a relative `scope` array and returns one ID covering both phases. Its final result has a `report` from Codex and a nested `review` from Antigravity when available. Specify `codex` or `antigravity` to skip the second worker, or `both` for two reviews with the same brief.
 
 Codex uses ephemeral noninteractive sessions, its read-only or workspace-write sandbox, and no approval requests. Codex may require a Git repository or a trusted project. Antigravity uses plan mode for reviews, auto mode for edits and requests the terminal sandbox. CLI features depend on platform, account and local policy. Edit scopes are worker instructions, not filesystem isolation. Review the actual changes. Claude is instructed to preserve existing edits, avoid secrets and verify the work.
 

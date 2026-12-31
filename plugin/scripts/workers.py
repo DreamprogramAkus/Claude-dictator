@@ -8,7 +8,7 @@ import signal
 import time
 from uuid import uuid4
 
-from usage import record
+from usage import record, quota_delay, review_paused
 
 HOME = Path.home()
 PROGRAM = {"codex": "codex", "antigravity": "agy", "claude": "claude"}
@@ -244,13 +244,16 @@ class Job:
             return
         self.proc = None
         self.status, self.ended = "running", None
-        self.reviewer = Job("antigravity", "review", None, self.timeout)
+        paused = review_paused()
+        if paused:
+            self.details["review_fallback"] = "Antigravity quota cooldown"
+        self.reviewer = Job("codex" if paused else "antigravity", "review", None, self.timeout)
         focus = ("Independently verify the implementation in " + json.dumps(self.scope) +
                  ". Inspect the actual changes, including new files. Identify regressions, "
                  "missing checks and unmet requirements. The assignment below describes the "
                  "writer's goal. Do not implement it or change anything.\n")
         try:
-            argv, payload = request("antigravity", "review", task, None, focus)
+            argv, payload = request(self.reviewer.provider, "review", task, None, focus)
             async def collect():
                 self.reviewer.handle = asyncio.create_task(self.reviewer.run(root, argv, payload))
                 await self.reviewer.handle
@@ -259,9 +262,10 @@ class Job:
                 return result
 
             review = await collect()
-            if (not self.stop_requested and review["status"] == "failed"
-                    and review.get("error", "").strip() == "Empty response."):
-                # Only retry a blank review. Never repeat writes or a denied operation.
+            error = review.get("error", "").strip()
+            if (not paused and not self.stop_requested and review["status"] == "failed"
+                    and (error == "Empty response." or quota_delay(error))):
+                self.details["review_fallback"] = "Antigravity quota reached" if quota_delay(error) else "Empty review"
                 self.details["initial_review"] = review
                 self.reviewer = Job("codex", "review", None, self.timeout)
                 argv, payload = request("codex", "review", task, None, focus)
@@ -354,6 +358,9 @@ class Team:
             providers = ("codex",) if automatic_edit else PROVIDERS
         else:
             providers = PROVIDERS if worker == "both" else (worker,)
+        paused = worker == "auto" and mode == "review" and review_paused()
+        if paused:
+            providers = ("codex",)
         active = [j for j in self.jobs.values() if not j.handle.done()]
         if active and (mode == "edit" or any(j.mode == "edit" for j in active)):
             raise ValueError("Writer needs exclusive access. Wait for running jobs first.")
@@ -386,7 +393,9 @@ class Team:
                 job.handle = asyncio.create_task(job.run(self.root, args, data))
             started.append(job.view())
             if automatic_edit:
-                started[-1]["next"] = "antigravity review"
+                started[-1]["next"] = "codex review" if review_paused() else "antigravity review"
+            elif paused:
+                started[-1]["notice"] = "Antigravity quota cooldown. Codex only."
         return {"jobs": started}
 
     def get(self, job_id):
@@ -394,15 +403,17 @@ class Team:
             raise ValueError("Unknown or expired job. Call result without ids to list recent jobs.")
         return self.jobs[job_id]
 
-    async def result(self, ids=None, wait=0):
-        if type(wait) is not int or not 0 <= wait <= 30:
+    async def result(self, ids=None, wait=None):
+        if wait is not None and (type(wait) is not int or not 0 <= wait <= 30):
             raise ValueError("Wait must be 0 to 30 seconds.")
         if ids is None:
             return {"jobs": [job.view(False) for job in self.jobs.values()]}
         if not isinstance(ids, list) or not 1 <= len(ids) <= 2:
             raise ValueError("Select one or two job IDs.")
         jobs = [self.get(i) for i in ids]
-        if wait:
+        # Waiting on handles releases the event loop. Cancelling a waiter leaves workers
+        # available by ID, so a client timeout never requires replaying the edit.
+        if wait is None or wait:
             await asyncio.wait([j.handle for j in jobs], timeout=wait)
         return {"jobs": [j.view() if j.handle.done() else {**j.view(False), "status": "running"}
                          for j in jobs]}

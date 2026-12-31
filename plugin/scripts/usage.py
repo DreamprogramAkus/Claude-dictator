@@ -1,6 +1,7 @@
 """Per-user worker receipts. Never store prompts, file contents or replies."""
 import os
 import sqlite3
+import re
 from contextlib import contextmanager
 from pathlib import Path
 import time
@@ -20,9 +21,30 @@ def database():
             db.execute("""CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY, project TEXT, worker TEXT, mode TEXT, started REAL,
                 status TEXT, seconds REAL, input INTEGER, output INTEGER, note TEXT)""")
+            db.execute("CREATE TABLE IF NOT EXISTS review_pause (worker TEXT PRIMARY KEY, until REAL)")
             yield db
     finally:
         db.close()
+
+
+def quota_delay(error):
+    """Recognize the CLI's quota diagnostic, never free-form worker replies."""
+    if not re.match(r"(?i)^(?:error: )?individual quota reached\b", error.strip()):
+        return 0
+    match = re.search(r"(?i)resets in\s+(?:(\d{1,3})h)?(?:(\d{1,2})m)?(?:(\d{1,2})s)?", error)
+    if match:
+        h, m, s = map(int, match.groups("0"))
+        return min(86400, max(1, h*3600 + m*60 + s)) if any((h,m,s)) else 900
+    return 900
+
+
+def review_paused():
+    try:
+        with database() as db:
+            row = db.execute("SELECT until FROM review_pause WHERE worker='antigravity'").fetchone()
+            return bool(row and row[0] > time.time())
+    except (sqlite3.Error, OSError):
+        return False
 
 
 def record(job, root):
@@ -30,7 +52,10 @@ def record(job, root):
     tokens = data.get("tokens", {})
     error = data.get("error", "").lower()
     note = ""
-    if "empty response" in error:
+    delay = quota_delay(error) if job.provider == "antigravity" and job.status == "failed" else 0
+    if delay:
+        note = "quota reached"
+    elif "empty response" in error:
         note = "empty response"
     elif "login" in error or "signed in" in error:
         note = "check login"
@@ -40,6 +65,11 @@ def record(job, root):
         note = "CLI error"
     try:
         with database() as db:
+            if delay:
+                db.execute("INSERT OR REPLACE INTO review_pause VALUES (?,?)",
+                           (job.provider, time.time() + delay))
+            elif job.provider == "antigravity" and job.status == "completed":
+                db.execute("DELETE FROM review_pause WHERE worker=?", (job.provider,))
             db.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?,?,?,?)",
                        (job.id, str(root), job.provider, job.mode, job.wall_start, job.status,
                         job.view()["seconds"], tokens.get("input_tokens"), tokens.get("output_tokens"), note))

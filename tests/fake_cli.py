@@ -47,11 +47,16 @@ if "Independently verify the implementation in" in text:
     assert "Review only." in text
     assert Path("fix.txt").read_text() == "codex"
     assert "codex private report" not in text
+    if task in ("write-quota", "write-denied") and name == "agy":
+        error = ("Individual quota reached. Please upgrade your subscription to increase your limits. "
+                 "Resets in 14h38m0s." if task == "write-quota" else "Permission denied")
+        print(json.dumps({"event":"result","result":{"status":"ERROR","error":error}}))
+        sys.exit(1)
     if task == "write-empty-review" and name == "agy":
         print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":""}}))
         sys.exit(0)
     task = "wait" if task == "write-slow-review" else "checked after edit"
-elif task in ("write", "write-slow-review", "write-empty-review"):
+elif task in ("write-quota", "write-denied", "write", "write-slow-review", "write-empty-review"):
     assert '["fix.txt"]' in text
     Path("fix.txt").write_text(name)
     task = "private report"

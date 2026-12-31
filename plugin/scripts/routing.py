@@ -92,7 +92,7 @@ def gate(event):
                 db.execute("UPDATE turns SET state=? WHERE session=?", (json.dumps(state), key))
                 if state["pending"]:
                     return {"decision": "block", "reason":
-                            "Dictator jobs are still outstanding. Collect result with wait 30 for IDs " +
+                            "Dictator jobs are still outstanding. Call result once, omitting wait, for IDs " +
                             ", ".join(state["pending"]) + ". Check the reports or explain the specific failure. Do not repeat writes."}
                 needs_review = (state.get("implemented") or state["edits"] >= 2 or
                                 state["substantial"] and (state["edits"] or state["reads"] >= 3))
@@ -114,7 +114,7 @@ def gate(event):
                 if not writing:
                     return
                 if state["pending"]:
-                    reason = ("Wait for active Dictator jobs. Collect result with wait 30 for " +
+                    reason = ("Wait for active Dictator jobs. Call result once, omitting wait, for " +
                               ", ".join(state["pending"]) + " before changing the workspace.")
                 elif state.get("implemented"):
                     reason = ("Codex already handled the previous assignment. Verify its diff. "

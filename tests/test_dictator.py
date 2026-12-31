@@ -69,6 +69,48 @@ class WorkerTests(Fixture, unittest.IsolatedAsyncioTestCase):
         from usage import dashboard
         self.assertEqual(sorted(j["mode"] for j in dashboard(self.demo)["recent"]), ["edit","review","review"])
 
+    async def test_quota_fallback_and_cooldown(self):
+        from usage import dashboard, review_paused, quota_delay
+        self.assertEqual(quota_delay("Individual quota reached. Resets in 14h38m0s."), 52680)
+        self.assertEqual(quota_delay("Permission denied"), 0)
+        self.assertEqual(quota_delay("Individual quota reached."), 900)
+        job, = await self.collect(self.start("auto", "write-quota", mode="edit", scope=["fix.txt"]))
+        self.assertEqual(job["status"], "completed", job)
+        self.assertEqual(job["review"]["report"], "codex checked after edit")
+        self.assertEqual(job["initial_review"]["worker"], "antigravity")
+        self.assertTrue(review_paused())
+        import time
+        with patch("usage.time.time", return_value=time.time()+52681):
+            self.assertFalse(review_paused())
+        job, = await self.collect(self.start("auto", "write", mode="edit", scope=["fix.txt"]))
+        self.assertIn("cooldown", job["review_fallback"])
+        self.assertEqual(job["review"]["worker"], "codex")
+        self.assertEqual([r["note"] for r in dashboard(self.demo)["recent"]
+                          if r["worker"] == "antigravity"], ["quota reached"])
+        single, = await self.collect(self.start("auto", "roles"))
+        self.assertEqual(single["worker"], "codex")
+        await self.collect(self.start("antigravity", "check"))
+        self.assertFalse(review_paused())
+
+    async def test_no_review_retry_on_denial(self):
+        job, = await self.collect(self.start("auto", "write-denied", mode="edit", scope=["fix.txt"]))
+        self.assertEqual(job["status"], "partial")
+        self.assertNotIn("initial_review", job)
+        self.assertEqual(job["review"]["worker"], "antigravity")
+
+    async def test_cancel_wait_and_rejoin(self):
+        ids = self.start(task="wait")
+        waiter = asyncio.create_task(self.team.result(ids))
+        await asyncio.sleep(0.05)
+        self.assertFalse(waiter.done())
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        self.assertEqual((await self.team.result(ids, wait=0))["jobs"][0]["status"], "running")
+        again = asyncio.create_task(self.team.result(ids))
+        await self.team.cancel(ids[0])
+        self.assertEqual((await again)["jobs"][0]["status"], "cancelled")
+
     async def test_missing_reviewer_keeps_writer_result(self):
         with patch.dict(os.environ, {"DICTATOR_AGY": str(self.home / "missing")}):
             job, = await self.collect(self.start("auto", "write", mode="edit", scope=["fix.txt"]))
@@ -266,6 +308,13 @@ class StdioTests(Fixture, unittest.IsolatedAsyncioTestCase):
         result = await self.rpc("tools/call", name=name, arguments=args)
         self.assertEqual(result["isError"], is_error, result)
         return json.loads(result["content"][0]["text"])
+
+    async def test_single_completion_call(self):
+        batch = await self.call("delegate", task="write-quota", mode="edit", scope=["fix.txt"])
+        job, = (await self.call("result", ids=[batch["jobs"][0]["id"]]))["jobs"]
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["review"]["report"], "codex checked after edit")
+        self.assertEqual(self.count, 2)
 
     async def test_mcp_roundtrip(self):
         response = await self.rpc("initialize", protocolVersion="2025-06-18")

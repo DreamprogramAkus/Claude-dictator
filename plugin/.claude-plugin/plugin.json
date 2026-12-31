@@ -1,6 +1,6 @@
 {
   "name": "dictator",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Claude leads projects, delegates to Codex and Antigravity, and verifies the result with minimal interruptions.",
   "author": { "name": "Claude Dictator" }
 }
