@@ -2,7 +2,7 @@
 
 Claude Code leads the task, makes routine decisions, assigns work to your existing Codex and Google Antigravity CLIs, then checks the result. Use ordinary language. The plugin works with your project instructions and existing skills, including Workbench if present.
 
-## Upgrading to 2.4
+## Upgrading to 2.5
 
 Run `./dictator --upgrade` from this checkout and start a new Claude session. The upgrade preserves a manually copied plugin in a backup under your personal plugin data folder and links this checkout. Keep the checkout in place. If the plugin is already linked, updating the checkout and reopening Claude is enough. Sessions that are already open keep their old team server until you restart them, so let running jobs finish first.
 
@@ -17,6 +17,10 @@ Run `./dictator --upgrade` from this checkout and start a new Claude session. Th
 
 On each normal prompt the plugin gives Claude a routing instruction. Claude checks whether the task is safe to share, then prepares a focused assignment. The hook never sends the raw prompt to a worker. An edit is never automatically repeated.
 
+### Claude model usage
+
+Keep your selected main model for design, difficult debugging and integration. For large read-only tasks Claude can assign `dictator:lookup` to Haiku (six turns) or `dictator:triage` to Sonnet (ten turns). Both get only Read, Grep and Glob. Use targeted reads for small questions. Check active models with `/tasks`. Claude decides when to delegate. These helpers consume Claude quota and savings depend on the workload.
+
 ### Waiting, reviews and quota
 
 `delegate` returns at once with job IDs and a `wait` command. Claude runs that command in the background, continues with other work or ends its turn, and Claude Code notifies it when the jobs end. It then calls `result` once for the reports. The command only reads local job receipts. It exits when the jobs end or their session closes. Claude Code may ask you to approve it the first time, depending on your permission mode. One-shot (`-p`) and SDK sessions stop their workers when the turn ends, so they get no `wait` command and use a blocking `result` call instead. Explicit `wait` values from 0 to 30 on `result` still request a bounded status check. Omitting IDs lists jobs immediately.
@@ -29,7 +33,7 @@ On an individual quota error the server stores an Antigravity reset timestamp lo
 
 Version 2.4 optimizes elapsed time. Claude keeps the critical path and immediately starts separate Codex jobs for independent work. For example, Claude can implement a UI while Codex works on the API and another Codex process handles an independent importer. Agree on contracts first. Combine related edits and serialize dependencies. Parallel workers consume quota concurrently.
 
-Before delegation Claude can make five edits totaling up to 60 lines per prompt. While Codex writes, Claude can make larger edits with file tools outside all reserved paths. Shell writes wait for collection. After successful implementation Claude can finish integration locally. One reminder after three investigation calls encourages early parallel research. If the writer fails, times out or is unavailable, Claude can inspect partial changes and recover locally within existing permissions. A cancelled job does not unlock large local writes. Running jobs stay tracked when you send new messages.
+Before delegation Claude can make five edits totaling up to 60 lines per prompt. While Codex writes, Claude can make larger edits with file tools outside all reserved paths. Shell writes wait for collection. After successful implementation Claude can finish integration locally. After three investigation calls a reminder suggests parallel research only if no edits or delegation have started. If the writer fails, times out or is unavailable, Claude can inspect partial changes and recover locally within existing permissions. A cancelled job does not unlock large local writes. Running jobs stay tracked when you send new messages.
 
 The check covers Edit, Write, MultiEdit, NotebookEdit and common Bash writes such as redirection, patches, in-place edits and file operations. Shell matching is heuristic. Custom scripts may evade detection and unusual quoting may trigger it. It is not a sandbox. A stop hook checks for uncollected jobs and for Codex edits or large local changes without a review. It lets the turn end while a background wait runs. It can request one more turn. It never retries indefinitely or grants tool permissions.
 

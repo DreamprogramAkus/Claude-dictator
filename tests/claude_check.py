@@ -36,6 +36,9 @@ async def handshake(launcher, project, env):
 
     try:
         info = await control(1, "initialize")
+        agents = {a["name"]: a.get("model") for a in info["agents"]}
+        assert agents.get("dictator:lookup") == "haiku"
+        assert agents.get("dictator:triage") == "sonnet"
         expected = {f"dictator:{path.parent.name}" for path in (ROOT / "plugin/skills").glob("*/SKILL.md")}
         assert expected <= {item["name"] for item in info["commands"]}, "Skills missing"
         assert info["current_permission_mode"] == "auto", info["current_permission_mode"]
@@ -49,7 +52,7 @@ async def handshake(launcher, project, env):
         assert {t["name"] for t in servers[0]["tools"]} == {"delegate", "result", "doctor", "cancel", "usage"}
         assert Path(servers[0]["config"]["args"][-1]).resolve() == project
         assert sum(h.startswith("SessionStart") for h in hooks) == 1, hooks
-        print(launcher.name, "passed: auto, six skills, one session hook and five connected tools")
+        print(launcher.name, "passed: auto, six skills, Haiku and Sonnet helpers, one session hook and five connected tools")
     finally:
         proc.stdin.close()
         try:

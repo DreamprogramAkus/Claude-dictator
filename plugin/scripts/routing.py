@@ -14,7 +14,7 @@ SKIP = re.compile(r"\b(solo|locally only|local only|offline|private|confidential
                   r"(?:don't|do not|never|without|skip|no) (?:use |using )?(?:delegat\w*|codex|antigravity|review|subagents?))\b"
                   r"|不要委派|不要分配|自己做|不用代理|不要调用|仅本地|保密", re.I)
 ONE_PROVIDER = re.compile(r"\b(?:antigravity|codex)\s+only\b|\bonly (?:use )?(?:codex|antigravity)\b", re.I)
-READ = {"Read", "Grep", "Glob", "Bash", "Agent"}
+READ = {"Read", "Grep", "Glob", "Bash"}
 WRITE = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 PREFIX = "mcp__plugin_dictator_team__"
 # A Codex edit takes minutes, so Claude makes small changes itself. Limits apply to each prompt.
@@ -257,7 +257,11 @@ def gate(event):
             elif not state["pending"]:
                 db.execute("DELETE FROM turns WHERE session=?", (key,))
                 return
+        elif name == "Agent":
+            state["delegated"] = True
         elif name.startswith(PREFIX):
+            if name == PREFIX + "delegate":
+                state["delegated"] = True
             collect(state, name, event)
         elif name == "Bash" and data.get("run_in_background") and (
                 match := BACKGROUND_WAIT.search(data.get("command") or "")):
@@ -274,13 +278,14 @@ def gate(event):
             state["lines"] += size(event)
         elif name in READ:
             state["reads"] += 1
-            if state["reads"] == LONG_INVESTIGATION and not state["pending"] and not state["implemented"]:
+            if (state["reads"] == LONG_INVESTIGATION and not state["pending"] and not state["implemented"]
+                    and not state.get("delegated") and not state["edits"]):
                 action = {"hookSpecificOutput": {
                     "hookEventName": "PostToolUse",
                     "additionalContext": (
-                        "This is becoming a long investigation. If a focused read-only question would help, send it "
-                        "to Codex via dictator:run (worker codex, mode review) and keep working while it runs. "
-                        "Skip if nearly finished, private, restricted, unrelated or already assigned.")}}
+                        "Only for substantial independent research, choose one helper per question. "
+                        "Use dictator:lookup for facts, dictator:triage for diagnosis or dictator:run "
+                        "(worker codex, mode review) for a separate hypothesis. Skip near completion.")}}
         db.execute("INSERT OR REPLACE INTO turns VALUES (?,?,?)", (key, time.time(), json.dumps(state)))
     return action
 

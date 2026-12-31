@@ -11,7 +11,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from workers import Team, doctor
-from routing import NOTIFICATION, SKIP, eligible, monitor
+from routing import NOTIFICATION, ONE_PROVIDER, SKIP, eligible, monitor
 from usage import dashboard, one_shot, progress, project_folder
 import sqlite3
 
@@ -197,20 +197,13 @@ def route(event):
     prompt = event.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip() or prompt.lstrip().startswith(("/", NOTIFICATION)):
         return None
-    if not eligible(event) or SKIP.search(prompt):
+    if not eligible(event) or SKIP.search(prompt) or ONE_PROVIDER.search(prompt):
         return None
     return {"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
         "additionalContext": (
-            "Optimize elapsed time. Do tiny tasks directly. For separable work use dictator:run immediately. "
-            "Keep a substantial independent part for yourself. Launch up to two independent Codex edits "
-            "back to back with separate delegate calls (worker auto, mode edit, disjoint scopes). "
-            "Start each returned wait command with Bash run_in_background. Work on your own files "
-            "while they run. Collect each result once on notification. Never poll. "
-            "After Codex changes the project, get one independent review of the finished result, not one per edit. "
-            "Honor solo requests, provider choices, privacy limits and prior approval gates. "
-            "Handle quick questions, status and short investigations locally. "
-            "Do not launch duplicate jobs on a continuation.")}}
+            "Quick tasks directly. Split independent work early via dictator:run, up to two Codex writers. "
+            "Keep working, collect once, review together. Respect privacy and provider choices. Avoid duplicate jobs.")}}
 
 
 def main(args):

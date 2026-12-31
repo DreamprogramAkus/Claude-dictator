@@ -336,6 +336,19 @@ class Gate(unittest.TestCase):
         monitor(dict(session_id="session", hook_event_name="UserPromptSubmit", prompt="fix", cwd=str(Path.home())))
         self.assertTrue(self.edit(500))
 
+    def test_no_extra_research_after_agent_or_edit(self):
+        for name in ("Agent", "Edit"):
+            self.prompt("fix this")
+            self.tool(name)
+            for _ in range(4):
+                self.assertIsNone(self.tool("Read"))
+
+    def test_compact_prompt_and_provider_choice(self):
+        self.assertIsNone(route({"prompt": "Codex only please"}))
+        self.assertIsNone(route({"prompt": "work solo"}))
+        hint = route({"prompt": "implement the importer"})["hookSpecificOutput"]["additionalContext"]
+        self.assertLessEqual(len(hint), 220)
+
     def test_long_investigation_reminder_once(self):
         self.prompt("why is it slow?")
         for i in range(20):
