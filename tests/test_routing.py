@@ -138,7 +138,7 @@ class Gate(unittest.TestCase):
         self.job(scope=["src"])
         self.assertTrue(self.edit(path="docs/readme.md"))
         self.assertFalse(self.edit(path="src/a.py"))
-        self.assertFalse(self.edit(61, path="docs/readme.md"))
+        self.assertTrue(self.edit(61, path="docs/readme.md"))
         self.assertFalse(self.shell("echo x > docs/readme.md"))
 
     def test_codex_scope_holds_when_the_shell_moved_to_a_subfolder(self):
@@ -148,6 +148,28 @@ class Gate(unittest.TestCase):
         with patch.dict(os.environ, CLAUDE_PROJECT_DIR=str(self.folder / "removed")):
             for name in ("docs", "src"):
                 self.assertFalse(self.edit(path="src/a.py", cwd=str(self.project / name)), name)
+
+    def test_parallel_scopes_release_independently(self):
+        a = self.job(id="a"*12, scope=["src"])
+        b = self.job(id="b"*12, scope=["tests"])
+        self.prompt("continue")
+        self.assertFalse(self.edit(path="Src/main.py"))
+        self.assertFalse(self.edit(path="tests/test.py"))
+        self.assertTrue(self.edit(150, path="ui/main.py"))
+        self.finish(b)
+        self.assertTrue(self.edit(80, path="tests/test.py"))
+        self.assertFalse(self.edit(path="src/main.py"))
+        self.finish(a)
+        self.assertTrue(self.edit(100, path="src/main.py"))
+        self.assertIn("mode review", self.stop()["reason"])
+
+    def test_partial_failure_preserves_sibling(self):
+        a = self.job(id="a"*12, scope=["src"])
+        b = self.job(id="b"*12, scope=["tests"])
+        self.finish(a, "failed")
+        self.assertFalse(self.edit(path="tests/test.py"))
+        self.finish(b)
+        self.assertIn("mode review", self.stop()["reason"])
 
     def test_separate_waits_add_up(self):
         for id in ("a" * 12, "b" * 12):
@@ -186,8 +208,9 @@ class Gate(unittest.TestCase):
         self.shell("python3 team.py wait " + job.id, run_in_background=True)
         self.assertIsNone(self.stop())
         self.assertIsNone(self.prompt(note))
+        self.assertFalse(self.edit(path="src/a.py"))
         self.finish(job)
-        self.assertFalse(self.edit())
+        self.assertTrue(self.edit())  # integration after collection is local
         self.assertIn("mode review", self.stop()["reason"])
         self.prompt("work solo")
         self.prompt(note)
@@ -285,7 +308,7 @@ class Gate(unittest.TestCase):
 
     def test_unavailable_writer_allows_recovery(self):
         self.finish(self.job())
-        self.assertFalse(self.edit(61))
+        self.assertTrue(self.edit(61))
         self.send("delegate", worker="codex", mode="edit", status="unavailable")
         self.assertTrue(self.edit(61))
 
@@ -316,7 +339,7 @@ class Gate(unittest.TestCase):
     def test_long_investigation_reminder_once(self):
         self.prompt("why is it slow?")
         for i in range(20):
-            self.assertEqual("worker codex" in str(self.tool("Read")), i == 11)
+            self.assertEqual("worker codex" in str(self.tool("Read")), i == 2)
 
     def test_no_reminder_while_a_job_runs(self):
         self.job()

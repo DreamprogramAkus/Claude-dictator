@@ -111,6 +111,28 @@ class WorkerTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([j.get("report") for j in jobs], ["codex " + task, "agy " + task], jobs)
         self.assertFalse((self.demo / "injected").exists())
 
+    async def test_simultaneous_codex_edits(self):
+        ids = self.start("auto", "left", mode="edit", scope=["left"])
+        ids += self.start("codex", "right", mode="edit", scope=["right"])
+        with self.assertRaises(ValueError):
+            self.start(mode="edit", scope=["third"])
+        jobs = await self.collect(ids)
+        self.assertEqual([j["status"] for j in jobs], ["completed"] * 2)
+        for path in ("left", "right"):
+            self.assertEqual((self.demo/path).read_text(), "joined")
+
+    async def test_writer_collisions(self):
+        (self.demo/"src").mkdir()
+        (self.demo/"alias").symlink_to(self.demo/"src")
+        ids = self.start("auto", "slow", mode="edit", scope=["src/lib", "config"])
+        for scope in ("src", "src/lib/x", "SRC/LIB", "alias/lib", "config"):
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                self.start(mode="edit", scope=[scope])
+        with self.assertRaises(ValueError):
+            self.start("antigravity", "test", mode="edit", scope=["docs"])
+        ids += self.start(mode="edit", scope=["src/library"])
+        await self.collect(ids)
+
     async def test_edit_scopes_and_exclusivity(self):
         for worker, author in [("codex", "codex"), ("antigravity", "agy")]:
             ids = self.start(worker, "write", mode="edit", scope=["fix.txt"])

@@ -2,7 +2,7 @@
 
 Claude Code leads the task, makes routine decisions, assigns work to your existing Codex and Google Antigravity CLIs, then checks the result. Use ordinary language. The plugin works with your project instructions and existing skills, including Workbench if present.
 
-## Upgrading to 2.3
+## Upgrading to 2.4
 
 Run `./dictator --upgrade` from this checkout and start a new Claude session. The upgrade preserves a manually copied plugin in a backup under your personal plugin data folder and links this checkout. Keep the checkout in place. If the plugin is already linked, updating the checkout and reopening Claude is enough. Sessions that are already open keep their old team server until you restart them, so let running jobs finish first.
 
@@ -12,7 +12,7 @@ Run `./dictator --upgrade` from this checkout and start a new Claude session. Th
 | --- | --- |
 | “Fix the save corruption bug and add a regression test.” | Claude scopes the change and Codex implements it in the background. Claude keeps working, then checks the diff and tests it while an independent review runs. |
 | “Make the button a little smaller.” | Claude does it directly. |
-| “Find out why gameplay stutters when loading a level.” | Claude investigates first. For a long search it can send Codex a focused question and keep going. |
+| “Find out why gameplay stutters when loading a level.” | Claude investigates first. For separate hypotheses Claude and Codex investigate concurrently. |
 | “Work solo on this” or “Use only Codex” | Claude follows your provider choice. Quick questions and status updates stay with Claude. |
 
 On each normal prompt the plugin gives Claude a routing instruction. Claude checks whether the task is safe to share, then prepares a focused assignment. The hook never sends the raw prompt to a worker. An edit is never automatically repeated.
@@ -27,7 +27,9 @@ On an individual quota error the server stores an Antigravity reset timestamp lo
 
 ### How the checks work
 
-Claude can change up to 5 edits and 60 lines per prompt itself. A hook holds larger changes and asks Claude to assign them to Codex with `worker: auto`, `mode: edit` and a narrow scope. While Codex works, Claude can still make small edits outside that scope. Files outside the project are not counted. After 12 investigation calls without a worker, Claude gets one reminder that Codex can help. If the writer fails, times out or is unavailable, Claude can inspect partial changes and recover locally within existing permissions. A cancelled job does not unlock large local writes. Running jobs stay tracked when you send new messages.
+Version 2.4 optimizes elapsed time. Claude keeps the critical path and immediately starts separate Codex jobs for independent work. For example, Claude can implement a UI while Codex works on the API and another Codex process handles an independent importer. Agree on contracts first. Combine related edits and serialize dependencies. Parallel workers consume quota concurrently.
+
+Before delegation Claude can make five edits totaling up to 60 lines per prompt. While Codex writes, Claude can make larger edits with file tools outside all reserved paths. Shell writes wait for collection. After successful implementation Claude can finish integration locally. One reminder after three investigation calls encourages early parallel research. If the writer fails, times out or is unavailable, Claude can inspect partial changes and recover locally within existing permissions. A cancelled job does not unlock large local writes. Running jobs stay tracked when you send new messages.
 
 The check covers Edit, Write, MultiEdit, NotebookEdit and common Bash writes such as redirection, patches, in-place edits and file operations. Shell matching is heuristic. Custom scripts may evade detection and unusual quoting may trigger it. It is not a sandbox. A stop hook checks for uncollected jobs and for Codex edits or large local changes without a review. It lets the turn end while a background wait runs. It can request one more turn. It never retries indefinitely or grants tool permissions.
 
@@ -80,7 +82,7 @@ For an unattended run, use `~/.local/bin/dictator -p "Review the current diff wi
 
 ## What runs
 
-The plugin exposes five local MCP tools called `delegate`, `result`, `cancel`, `usage` and `doctor`. Claude starts jobs in the project directory, can work independently while they run, and retrieves reports by ID. Each server allows two simultaneous reviews or one exclusive edit job. This lock covers workers in that session only. The default timeout is 15 minutes per worker, adjustable from 10 seconds to one hour. The latest 24 jobs stay in server memory. Closing the session stops active local worker processes. Partial edits remain on disk for inspection.
+The plugin exposes five local MCP tools called `delegate`, `result`, `cancel`, `usage` and `doctor`. Claude starts jobs in the project directory, can work independently while they run, and retrieves reports by ID. Each server allows two simultaneous reviews, two Codex edits on disjoint scopes, or one exclusive Antigravity edit. Submit separate delegate calls before waiting. Reviews require a stable tree. Overlapping paths, directory prefixes, case aliases and resolved symlinks are checked. Shared side effects of commands cannot be detected automatically. This lock covers workers in that session only. The default timeout is 15 minutes per worker, adjustable from 10 seconds to one hour. The latest 24 jobs stay in server memory. Closing the session stops active local worker processes. Partial edits remain on disk for inspection.
 
 The default `worker` is `auto`. An automatic review normally returns two job IDs. An edit requires a relative `scope` array and returns one Codex job. Specify `codex` or `antigravity` to pick the worker, or `both` for two reviews with the same brief.
 

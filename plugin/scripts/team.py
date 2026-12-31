@@ -26,7 +26,7 @@ def tool(name, description, properties, required=()):
 
 
 TOOLS = [
-    tool("delegate", "Start worker jobs and return at once. For changes too large to make yourself, specify mode edit, "
+    tool("delegate", "Start worker jobs and return at once. Launch up to two independent Codex edits via separate calls with disjoint paths. Specify mode edit, "
          "worker auto and scope. Codex edits and reports back. Mode review with worker auto runs Codex and "
          "Antigravity in parallel. Start the returned wait command in the background, keep working, "
          "then collect reports via result.", {
@@ -202,10 +202,11 @@ def route(event):
     return {"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
         "additionalContext": (
-            "Make small project changes yourself, up to about 5 edits and 60 changed lines per prompt. "
-            "For larger ones invoke dictator:run and delegate to Codex with worker auto, mode edit and narrow scope. "
-            "Do not sit and wait. Start the wait command that delegate returns with Bash and run_in_background, "
-            "continue with useful work, then end your turn. Call result once when notified. Never poll. "
+            "Optimize elapsed time. Do tiny tasks directly. For separable work use dictator:run immediately. "
+            "Keep a substantial independent part for yourself. Launch up to two independent Codex edits "
+            "back to back with separate delegate calls (worker auto, mode edit, disjoint scopes). "
+            "Start each returned wait command with Bash run_in_background. Work on your own files "
+            "while they run. Collect each result once on notification. Never poll. "
             "After Codex changes the project, get one independent review of the finished result, not one per edit. "
             "Honor solo requests, provider choices, privacy limits and prior approval gates. "
             "Handle quick questions, status and short investigations locally. "

@@ -43,6 +43,15 @@ else:
     print(json.dumps({"event": "step_update", "step_update": "omit internal text"}))
 task = text.split("Assignment from Claude:\n", 1)[1]
 assert task not in args
+if task in ("left", "right"):
+    assert name == "codex" and '["' + task + '"]' in text
+    Path(task).touch()
+    sibling = Path("right" if task == "left" else "left")
+    until = time.monotonic() + 4
+    while not sibling.exists():
+        assert time.monotonic() < until, "writers were serialized"
+        time.sleep(0.01)
+    Path(task).write_text("joined")
 if task == "write":
     assert '["fix.txt"]' in text
     Path("fix.txt").write_text(name)

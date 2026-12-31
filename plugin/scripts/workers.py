@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import unicodedata
 import time
 from uuid import uuid4
 
@@ -100,7 +101,9 @@ def request(provider, mode, task, scope, focus=""):
         brief += "Review only. Do not change files or run commands with side effects.\n"
     else:
         brief += "Edit only these relative files or directories: " + json.dumps(scope) + ".\n"
-        brief += ("Run only the checks that cover your change, not full suites or builds unless the "
+        brief += ("Other writers may be active. Leave shared lockfiles, generated files and unrelated "
+                  "diffs untouched. Use isolated test output. Report dependencies outside your scope. "
+                  "Run only the checks that cover your change, not full suites or builds unless the "
                   "assignment asks for them. Report as soon as those checks pass.\n")
     if provider == "antigravity" and mode == "review":
         brief += ("Use native file search and file reading tools only. Do not invoke Bash, "
@@ -275,6 +278,21 @@ class Job:
         await asyncio.shield(self.handle)
 
 
+def overlaps(left, right):
+    """Compare resolved paths component-wise, conservatively across macOS aliases."""
+    left, right = left.resolve(), right.resolve()
+    def key(path):
+        return tuple(unicodedata.normalize("NFC", x.casefold()) for x in path.parts)
+    a, b = key(left), key(right)
+    n = min(len(a), len(b))
+    if a[:n] == b[:n]:
+        return True
+    try:
+        return left.samefile(right)
+    except FileNotFoundError:
+        return False
+
+
 class Team:
     def __init__(self, root):
         self.root = Path(root).resolve(strict=True)
@@ -314,8 +332,14 @@ class Team:
         if paused:
             providers = ("codex",)
         active = [j for j in self.jobs.values() if not j.handle.done()]
-        if active and (mode == "edit" or any(j.mode == "edit" for j in active)):
-            raise ValueError("Writer needs exclusive access. Wait for running jobs first.")
+        for other in active:
+            if mode != other.mode:
+                raise ValueError("Reviews need exclusive access to a stable tree. Finish edits first.")
+            if mode == "edit":
+                if providers != ("codex",) or other.provider != "codex":
+                    raise ValueError("Only scoped Codex edits may run concurrently.")
+                if any(overlaps(self.root / a, self.root / b) for a in scope for b in other.scope):
+                    raise ValueError("Scopes overlap. Assign separate paths or wait for the first edit.")
         if len(providers) + len(active) > MAX_PENDING:
             raise ValueError("Two jobs maximum. Wait for running jobs first.")
         for job in list(self.jobs.values()):

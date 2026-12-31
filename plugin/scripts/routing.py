@@ -6,6 +6,7 @@ import re
 import sqlite3
 import time
 
+from workers import overlaps
 from usage import database, one_shot, progress, project_folder
 
 SKIP = re.compile(r"\b(solo|locally only|local only|offline|private|confidential|no agents?|"
@@ -18,7 +19,7 @@ WRITE = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 PREFIX = "mcp__plugin_dictator_team__"
 # A Codex edit takes minutes, so Claude makes small changes itself. Limits apply to each prompt.
 SMALL_EDITS, SMALL_LINES = 5, 60
-LONG_INVESTIGATION = 12
+LONG_INVESTIGATION = 3
 # Claude Code submits this as a prompt when a background command ends.
 NOTIFICATION = "<task-notification>"
 
@@ -56,7 +57,7 @@ def target(state, event):
     """The file an edit tool changes and the project folder, where known. The shell folder can move."""
     data = event.get("tool_input") or {}
     path = data.get("file_path") or data.get("notebook_path")
-    return (Path(path).resolve() if path else None,
+    return ((Path(event.get("cwd") or ".") / path).resolve() if path else None,
             project_folder(state["workspace"], os.environ.get("CLAUDE_PROJECT_DIR"), event.get("cwd")))
 
 
@@ -105,8 +106,9 @@ def start_turn(event, old):
                   or prompt.lstrip().startswith("/") and not prompt.lstrip().startswith("/dictator:run"))
     if exempt and not pending:
         return None
-    state = old if pending else dict(waiting=[], workspace=old.get("workspace"), reviewed=False, failed=False, writer=None, scope=[],
+    state = old if pending else dict(waiting=[], workspace=old.get("workspace"), reviewed=False, failed=False, writers={},
                                      implemented=False, fallback=False, large=False)
+    state["writers"] = {jid: scope for jid, scope in state["writers"].items() if jid in pending}
     state.update(pending=pending, exempt=exempt, reads=0, edits=0, lines=0, stop_requested=False)
     return state
 
@@ -114,28 +116,25 @@ def start_turn(event, old):
 def before_write(state, event):
     """Return a reason to hold this change, or None."""
     path, project = target(state, event)
+    if state["pending"]:
+        writers = state["writers"]
+        # Only precise file tools can prove that their path is outside every reservation.
+        if (path and project and set(writers) == set(state["pending"]) and all(writers.values())
+                and not any(overlaps(path, project / part)
+                            for scope in writers.values() for part in scope)):
+            return None
+        return ("Dictator jobs " + ", ".join(state["pending"]) +
+                " are using the workspace. Work on independent files with Edit or Write outside "
+                "all writer scopes. During review keep the tree stable. Collect each report when notified.")
     if path and project and not within(path, project):
         return None
-    if state["pending"]:
-        if state["writer"] and path and project and small(state, event) and not any(
-                within(path, (project / part).resolve()) for part in state["scope"]):
-            return None
-        return ("Dictator jobs " + ", ".join(state["pending"]) + " are still using the workspace" +
-                (" to change " + ", ".join(state["scope"]) if state["writer"] else "") +
-                ". Meanwhile read, plan or run checks" +
-                (", or make small Edit changes outside those paths" if state["writer"] else "") +
-                ". If they have finished, call result once with these IDs.")
-    if state["fallback"] or small(state, event):
+    # Once work is split, allow Claude to finish integration without another handoff.
+    if state["implemented"] or state["fallback"] or small(state, event):
         return None
-    if state["implemented"]:
-        return ("Codex already handled the previous assignment. Verify its diff. For a distinct remaining "
-                "change too large to make yourself, send only the new work to " + PREFIX + "delegate with "
-                "worker auto, mode edit and a narrow scope. Never replay an applied change. If nothing remains, finish.")
-    return ("This goes past the small changes you make yourself (" + str(SMALL_EDITS) + " edits and " +
-            str(SMALL_LINES) + " changed lines per prompt). Assign it to Codex with dictator:run and " + PREFIX +
-            "delegate, worker auto, mode edit, a sanitized assignment and narrow project-relative scope. "
-            "Do not split it into small edits or switch tools. If the team tools are unavailable or the task is "
-            "unsafe to share, explain that. The user can reply \"work solo\".")
+    return ("This change exceeds the local starting budget. Split independent work now with "
+            "dictator:run, worker auto, mode edit and narrow scopes. Keep the critical path locally. "
+            "If inseparable, give Codex the whole change and work on independent verification. "
+            "Respect privacy, permissions and solo requests.")
 
 
 def before_stop(state):
@@ -152,7 +151,7 @@ def before_stop(state):
                 ", ".join(state["pending"]) + ". Check them or explain the specific failure. Do not repeat writes.")
     if not (state["implemented"] or state["large"]) or state["reviewed"]:
         return None
-    if state["failed"]:
+    if state.get("review_failed") or (state["failed"] and not state["implemented"]):
         return ("Independent review failed or was cancelled. Do not repeat a denied action or rewrite. "
                 "Verify locally and disclose the missing review.")
     return ("The finished changes lack an independent review. Launch one with " + PREFIX + "delegate, worker auto, "
@@ -168,8 +167,9 @@ def collect(state, name, event):
         if jid in state["pending"]:
             state["pending"].remove(jid)
             state["failed"] = True
-            if jid == state["writer"]:
-                state["writer"] = None
+            if jid not in state["writers"]:
+                state["review_failed"] = True
+            state["writers"].pop(jid, None)
         return
     data = payload(event.get("tool_response"))
     state["workspace"] = data.get("workspace") or state["workspace"]
@@ -181,7 +181,9 @@ def collect(state, name, event):
         if name == PREFIX + "delegate" and status == "unavailable":
             state["failed"] = True
             if writer:
-                state.update(implemented=False, fallback=True)
+                state.update(fallback=True)
+            elif job.get("mode") == "review":
+                state["review_failed"] = True
             continue
         if not isinstance(jid, str) or not re.fullmatch("[a-f0-9]{12}", jid):
             continue
@@ -189,8 +191,8 @@ def collect(state, name, event):
             if jid not in state["pending"]:
                 state["pending"].append(jid)
             if writer:
-                state.update(writer=jid, scope=job.get("scope") or [], reviewed=False, implemented=False,
-                             fallback=False, failed=False)
+                state["writers"][jid] = job.get("scope") or []
+                state.update(reviewed=False, review_failed=False, fallback=False, failed=False)
             continue
         if status == "partial":  # A server from before 2.3 whose automatic review failed.
             status = "completed"
@@ -199,16 +201,18 @@ def collect(state, name, event):
             continue
         if status == "completed" and not job.get("report"):
             continue  # status-only list, collect full result first
-        if jid == state["writer"]:
+        if jid in state["writers"]:
             if not writer:
                 continue
-            state["writer"] = None
-            state["implemented"] = status == "completed"
-            state["fallback"] = status in ("failed", "timed_out")
+            del state["writers"][jid]
+            state["implemented"] |= status == "completed"
+            state["fallback"] |= status in ("failed", "timed_out")
         state["pending"].remove(jid)
         state["stop_requested"] = False  # A finished job can create new review work.
         if status != "completed":
             state["failed"] = True
+            if job.get("mode") == "review":
+                state["review_failed"] = True
         elif job.get("mode") == "review":
             state["reviewed"] = True
 
@@ -228,6 +232,9 @@ def gate(event):
         state = json.loads(row[0]) if row else {}
         if "lines" not in state:
             state = {}  # No tracked turn, or one saved by a version before 2.3.
+        if state and "writers" not in state:
+            previous = state.pop("writer", None)
+            state["writers"] = {previous: state.pop("scope", [])} if previous else {}
         name, data = event.get("tool_name", ""), event.get("tool_input") or {}
         if kind == "UserPromptSubmit":
             db.execute("DELETE FROM turns WHERE session=? OR stamp<?", (key, time.time()-86400))
@@ -237,7 +244,7 @@ def gate(event):
         elif not state or not eligible(event):
             return
         elif kind == "PreToolUse":
-            reason = before_write(state, event) if mutates(name, event) and not state["exempt"] else None
+            reason = before_write(state, event) if mutates(name, event) and (state["pending"] or not state["exempt"]) else None
             return reason and {"hookSpecificOutput": {
                 "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}
         elif kind == "Stop":
